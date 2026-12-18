@@ -1,0 +1,568 @@
+#!/bin/sh
+# Tesseract sync: follow the book manifest in the Dropbox app folder,
+# upload a copy of the reading database and a status file.
+# Busybox sh. Every path comes from ROOT, so the tests can use a fake root.
+
+ROOT=${TESSERACT_ROOT:-}
+ONBOARD=$ROOT/mnt/onboard
+BOOKS=$ONBOARD/tesseract
+HOME_DIR=$ONBOARD/.adds/tesseract
+CONFIG=$HOME_DIR/config
+STATE=$HOME_DIR/state
+DBHASH=$HOME_DIR/db_hash
+DLTMP=$HOME_DIR/tmp
+LOGDIR=$HOME_DIR/logs
+DB=$ONBOARD/.kobo/KoboReader.sqlite
+PKG=$ROOT/usr/local/tesseract
+SQLITE=$PKG/sqlite3
+CURL_BIN=$ROOT/usr/local/kobocloud/curl
+CA=$ROOT/usr/local/kobocloud/ca-bundle.crt
+QNDB=$ROOT/usr/bin/qndb
+MOUNTS=$ROOT/proc/mounts
+TMP=$ROOT/tmp
+LOCK=$TMP/tesseract.lock
+WORK=$TMP/tesseract.work.$$
+LOG=$TMP/tesseract-sync.$$.log
+
+# Nickel stores the book path without our fake root.
+DEVICE_BOOKS=/mnt/onboard/tesseract
+TOKEN_URL=https://api.dropbox.com/oauth2/token
+CONTENT_URL=https://content.dropboxapi.com/2/files
+SHELF_NAME="Up next"
+SHELF_ID=5e5ea7c7-7e55-4ac7-9c0b-0b0c0b0c0001
+STALE_SECONDS=1800
+BLOCK=4194304
+MAX_DROPS=3
+
+TAB=$(printf '\t')
+ID_RE='id:[A-Za-z0-9_-]+'
+NAME_RE='[a-z0-9][a-z0-9._-]{0,120}\.(epub|kepub\.epub|pdf)'
+HASH_RE='[0-9a-f]{64}'
+TIME_RE='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z'
+COUNT_RE='(0|[1-9][0-9]{0,5})'
+SIZE_RE='(0|[1-9][0-9]{0,9})'
+
+RESULT=ok
+DOWNLOADED=0
+DELETED=0
+KEPT=0
+DB_SHA=
+COPY_OK=0
+MANIFEST_OK=0
+UPNEXT_OK=0
+DROP_ALLOWED=0
+CHANGED=0
+HAVE_TOKEN=0
+CURL_PID=
+WATCHER=
+OWN_LOCK=0
+
+umask 077
+
+log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$LOG"; }
+
+fail() { # fail <result code> <log text>: the first failure sets the result
+    [ "$RESULT" = ok ] && RESULT=$1
+    log "result $1: $2"
+}
+
+matches() { # matches <value> <ERE without anchors>
+    case $1 in *"
+"*) return 1 ;; esac
+    printf '%s\n' "$1" | grep -Eqx "$2"
+}
+
+onboard_rw() {
+    opts=$(awk '$2 == "/mnt/onboard" { o = $4 } END { print o }' "$MOUNTS" 2>/dev/null)
+    case ",$opts," in *,rw,*) return 0 ;; esac
+    return 1
+}
+
+guard() { # call before each write to /mnt/onboard
+    onboard_rw || on_stop
+}
+
+flush() { sync; }
+
+# --- lock, stop and cleanup ----------------------------------------------------
+
+take_lock() {
+    if ! mkdir "$LOCK" 2>/dev/null; then
+        t=$(cat "$LOCK/time" 2>/dev/null)
+        matches "$t" '[0-9]+' || return 1
+        [ $(( $(date +%s) - t )) -gt $STALE_SECONDS ] || return 1
+        log "stale lock removed"
+        rm -rf "$LOCK"
+        mkdir "$LOCK" 2>/dev/null || return 1
+    fi
+    OWN_LOCK=1
+    echo $$ > "$LOCK/pid"
+    date +%s > "$LOCK/time"
+}
+
+cleanup() {
+    [ -n "$WATCHER" ] && kill "$WATCHER" 2>/dev/null
+    rm -rf "$WORK"
+    [ "$OWN_LOCK" = 1 ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = $$ ] && rm -rf "$LOCK"
+}
+
+on_stop() { # USB storage became active, or the USB rule sent TERM
+    trap '' TERM INT
+    [ -n "$CURL_PID" ] && kill "$CURL_PID" 2>/dev/null
+    CURL_PID=
+    RESULT=usb_stopped
+    log "stopped: USB storage active or stop signal"
+    # network only: no write to /mnt/onboard from here
+    [ "$HAVE_TOKEN" = 1 ] && upload_status
+    exit 1
+}
+
+start_watcher() {
+    main=$$
+    (
+        while sleep 1; do
+            kill -0 "$main" 2>/dev/null || exit 0
+            onboard_rw || { kill -TERM "$main"; exit 0; }
+        done
+    ) </dev/null >/dev/null 2>&1 &
+    WATCHER=$!
+}
+
+# --- Dropbox -------------------------------------------------------------------
+
+run_curl() { # runs in the background, so a stop signal can end it at once
+    "$CURL_BIN" --silent --show-error --fail --max-time 600 --cacert "$CA" "$@" </dev/null 2>>"$LOG" &
+    CURL_PID=$!
+    wait "$CURL_PID"
+    rc=$?
+    CURL_PID=
+    return $rc
+}
+
+conf() { sed -n "s/^$1=//p" "$CONFIG" 2>/dev/null | tr -d '\r' | head -n 1; }
+
+get_token() {
+    key=$(conf DROPBOX_APP_KEY)
+    refresh=$(conf DROPBOX_REFRESH_TOKEN)
+    if ! matches "$key" '[A-Za-z0-9]+' || ! matches "$refresh" '[A-Za-z0-9._-]+'; then
+        log "config has no valid DROPBOX_APP_KEY or DROPBOX_REFRESH_TOKEN"
+        return 1
+    fi
+    # the refresh token goes in a file, never in argv
+    printf 'grant_type=refresh_token&refresh_token=%s&client_id=%s' "$refresh" "$key" > "$WORK/tokenreq"
+    refresh=
+    run_curl -d "@$WORK/tokenreq" -o "$WORK/tokenresp" "$TOKEN_URL"
+    rc=$?
+    rm -f "$WORK/tokenreq"
+    if [ $rc != 0 ]; then
+        log "token refresh failed (curl $rc)"
+        rm -f "$WORK/tokenresp"
+        return 1
+    fi
+    tok=$(sed -n 's/.*"access_token": *"\([^"]*\)".*/\1/p' "$WORK/tokenresp" | head -n 1)
+    rm -f "$WORK/tokenresp"
+    if ! matches "$tok" '[A-Za-z0-9._-]+'; then
+        log "token response has no valid access token"
+        return 1
+    fi
+    printf 'Authorization: Bearer %s\n' "$tok" > "$WORK/auth"
+    tok=
+    HAVE_TOKEN=1
+}
+
+dbx_download() { # dbx_download <file id or path> <output file>
+    run_curl -X POST -H "@$WORK/auth" -H "Dropbox-API-Arg: {\"path\": \"$1\"}" -o "$2" "$CONTENT_URL/download"
+}
+
+dbx_upload() { # dbx_upload <path> <file> <add|overwrite>
+    run_curl -X POST -H "@$WORK/auth" \
+        -H "Dropbox-API-Arg: {\"path\": \"$1\", \"mode\": \"$3\", \"autorename\": false, \"mute\": true}" \
+        -H "Content-Type: application/octet-stream" --data-binary "@$2" -o "$WORK/upload.json" "$CONTENT_URL/upload"
+}
+
+# --- content hash --------------------------------------------------------------
+
+hex_to_octal() { # 64 hex digits -> printf octal escapes of the 32 bytes
+    h=$1
+    o=
+    while [ -n "$h" ]; do
+        p=${h%"${h#??}"}
+        h=${h#??}
+        o="$o\\$(printf '%03o' $((0x$p)))"
+    done
+    printf '%s' "$o"
+}
+
+content_hash() { # Dropbox content_hash: sha256 of the joined sha256 digests of 4 MiB blocks
+    size=$(wc -c < "$1")
+    blocks=$(( (size + BLOCK - 1) / BLOCK ))
+    i=0
+    esc=
+    while [ $i -lt $blocks ]; do
+        h=$(dd if="$1" bs=$BLOCK skip=$i count=1 2>/dev/null | sha256sum | cut -c1-64)
+        esc="$esc$(hex_to_octal "$h")"
+        i=$((i + 1))
+    done
+    printf "$esc" | sha256sum | cut -c1-64
+}
+
+file_size() { s=$(wc -c < "$1"); echo $((s)); }
+
+# --- manifest and up next ------------------------------------------------------
+
+check_manifest() { # sets MANIFEST_OK and DROP_ALLOWED; body lines go to $WORK/manifest.body
+    f=$WORK/manifest.txt
+    header=$(head -n 1 "$f")
+    if ! matches "$header" "tesseract-manifest 1 $COUNT_RE [01] $TIME_RE"; then
+        fail manifest_refused "manifest header"
+        return
+    fi
+    set -- $header
+    count=$3
+    sed 1d "$f" > "$WORK/manifest.body"
+    body=$WORK/manifest.body
+    if [ "$(grep -c '' "$body")" != "$count" ]; then
+        fail manifest_refused "manifest line count"
+        return
+    fi
+    if [ "$(grep -Evxc "$ID_RE$TAB$SIZE_RE$TAB$HASH_RE$TAB$NAME_RE" "$body")" != 0 ]; then
+        fail manifest_refused "manifest line format"
+        return
+    fi
+    if [ -n "$(cut -f1 "$body" | sort | uniq -d)" ] || [ -n "$(cut -f4 "$body" | sort | uniq -d)" ]; then
+        fail manifest_refused "manifest duplicate id or name"
+        return
+    fi
+    DROP_ALLOWED=$4
+    MANIFEST_OK=1
+}
+
+check_upnext() { # needs a checked manifest; names go to $WORK/upnext.body
+    f=$WORK/upnext.txt
+    header=$(head -n 1 "$f")
+    if ! matches "$header" "tesseract-upnext 1 $COUNT_RE $TIME_RE"; then
+        fail upnext_refused "up next header"
+        return
+    fi
+    set -- $header
+    sed 1d "$f" > "$WORK/upnext.body"
+    body=$WORK/upnext.body
+    if [ "$(grep -c '' "$body")" != "$3" ] \
+        || [ "$(grep -Evxc "$NAME_RE" "$body")" != 0 ] \
+        || [ -n "$(sort "$body" | uniq -d)" ]; then
+        fail upnext_refused "up next lines"
+        return
+    fi
+    missing=$(awk -F"$TAB" 'NR == FNR { if (FNR > 1) m[$4] = 1; next } !($1 in m) { n++ } END { print n + 0 }' "$WORK/manifest.txt" "$body")
+    if [ "$missing" != 0 ]; then
+        fail upnext_refused "up next name not in the manifest"
+        return
+    fi
+    UPNEXT_OK=1
+}
+
+# --- state ---------------------------------------------------------------------
+
+load_state() { # keeps only valid lines: the state file is on FAT and can be edited
+    if [ -f "$STATE" ]; then
+        tr -d '\r' < "$STATE" | grep -Ex "$ID_RE$TAB$HASH_RE$TAB$NAME_RE" > "$WORK/state"
+    else
+        log "no state file: local books are hashed"
+        : > "$WORK/state"
+    fi
+}
+
+state_hash() { awk -F"$TAB" -v n="$1" '$3 == n { h = $2 } END { print h }' "$WORK/state"; }
+
+state_set() { # state_set <id> <hash> <name>
+    awk -F"$TAB" -v n="$3" '$3 != n' "$WORK/state" > "$WORK/state.new"
+    printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$WORK/state.new"
+    mv -f "$WORK/state.new" "$WORK/state"
+}
+
+state_drop() { # state_drop <name>
+    awk -F"$TAB" -v n="$1" '$3 != n' "$WORK/state" > "$WORK/state.new"
+    mv -f "$WORK/state.new" "$WORK/state"
+}
+
+save_state() {
+    [ -f "$STATE" ] && cmp -s "$WORK/state" "$STATE" && return
+    guard
+    cp "$WORK/state" "$HOME_DIR/state.tmp" && mv -f "$HOME_DIR/state.tmp" "$STATE"
+    flush
+}
+
+# --- steps ---------------------------------------------------------------------
+
+has_progress() { # true when the database shows progress, or when the query fails
+    n=$("$SQLITE" -readonly "$DB" ".timeout 5000" \
+        "select count(*) from content where ContentID = 'file://$DEVICE_BOOKS/$1' and ContentType = 6 and (ReadStatus > 0 or ___PercentRead > 0);" \
+        </dev/null 2>>"$LOG") || return 0
+    [ "$n" != 0 ]
+}
+
+copy_database() {
+    copy=$WORK/kobo.sqlite
+    if ! "$SQLITE" "$DB" ".timeout 5000" ".backup \"$copy\"" </dev/null >>"$LOG" 2>&1; then
+        fail copy_failed "database backup"
+        return
+    fi
+    if ! "$SQLITE" "$copy" "delete from user; vacuum;" </dev/null >>"$LOG" 2>&1; then
+        fail copy_failed "user table clear"
+        return
+    fi
+    raw=$(sha256sum < "$copy" | cut -c1-64)
+    last_raw=
+    last_gz=
+    [ -f "$DBHASH" ] && read -r last_raw last_gz < "$DBHASH"
+    if [ "$raw" = "$last_raw" ] && matches "$last_gz" "$HASH_RE"; then
+        log "database copy unchanged"
+        DB_SHA=$last_gz
+        COPY_OK=1
+        return
+    fi
+    gzip -c "$copy" > "$copy.gz"
+    gz=$(sha256sum < "$copy.gz" | cut -c1-64)
+    if ! dbx_upload "/sync/db/$(date -u +%Y%m%dT%H%M%SZ).sqlite.gz" "$copy.gz" add; then
+        fail upload_failed "database copy upload"
+        return
+    fi
+    log "database copy uploaded"
+    DB_SHA=$gz
+    COPY_OK=1
+    guard
+    echo "$raw $gz" > "$DBHASH.tmp" && mv -f "$DBHASH.tmp" "$DBHASH"
+    flush
+}
+
+download_book() { # download_book <id> <size> <hash> <name>
+    part=$DLTMP/$4.part
+    guard
+    if ! dbx_download "$1" "$part"; then
+        rm -f "$part"
+        fail download_failed "book download"
+        return 1
+    fi
+    if [ "$(file_size "$part")" != "$2" ] || [ "$(content_hash "$part")" != "$3" ]; then
+        rm -f "$part"
+        fail hash_mismatch "book size or content hash"
+        return 1
+    fi
+    guard
+    mv -f "$part" "$BOOKS/$4"
+    flush
+    DOWNLOADED=$((DOWNLOADED + 1))
+    CHANGED=1
+}
+
+sync_books() {
+    while IFS="$TAB" read -r id size hash name; do
+        local_file=$BOOKS/$name
+        cur=$(state_hash "$name")
+        if [ -z "$cur" ] && [ -f "$local_file" ]; then
+            cur=$(content_hash "$local_file")
+            state_set "$id" "$cur" "$name"
+        fi
+        if [ -f "$local_file" ]; then
+            if [ "$cur" = "$hash" ]; then
+                state_set "$id" "$hash" "$name"
+                continue
+            fi
+            if has_progress "$name"; then
+                log "started book kept: content changed in Dropbox"
+                KEPT=$((KEPT + 1))
+                continue
+            fi
+        fi
+        download_book "$id" "$size" "$hash" "$name" && state_set "$id" "$hash" "$name"
+    done < "$WORK/manifest.body"
+    save_state
+}
+
+delete_dropped() {
+    awk -F"$TAB" 'NR == FNR { if (FNR > 1) m[$4] = 1; next } !($3 in m) { print $3 }' \
+        "$WORK/manifest.txt" "$WORK/state" > "$WORK/dropped"
+    while read -r name; do
+        if [ -f "$BOOKS/$name" ]; then
+            if [ "$DROP_ALLOWED" != 1 ] && [ $DELETED -ge $MAX_DROPS ]; then
+                fail drop_capped "more than $MAX_DROPS drops without drop-allowed"
+                break
+            fi
+            guard
+            rm -f "$BOOKS/$name"
+            flush
+            DELETED=$((DELETED + 1))
+            CHANGED=1
+        fi
+        state_drop "$name"
+    done < "$WORK/dropped"
+    save_state
+}
+
+write_collection() {
+    awk -F"$TAB" 'NR == FNR { s[$3] = 1; next } ($1 in s) { print }' "$WORK/state" "$WORK/upnext.body" \
+        | while read -r name; do [ -f "$BOOKS/$name" ] && echo "file://$DEVICE_BOOKS/$name"; done \
+        | LC_ALL=C sort > "$WORK/want"
+    if ! "$SQLITE" -readonly "$DB" ".timeout 5000" \
+        "select ContentId from ShelfContent where ShelfName = '$SHELF_NAME' and _IsDeleted = 'false';" \
+        </dev/null 2>>"$LOG" | LC_ALL=C sort > "$WORK/have"; then
+        fail collection_failed "collection read"
+        return
+    fi
+    shelf=$("$SQLITE" -readonly "$DB" ".timeout 5000" \
+        "select count(*) from Shelf where Id = '$SHELF_ID' and _IsDeleted = 'false';" </dev/null 2>>"$LOG")
+    if [ "$shelf" = 1 ] && cmp -s "$WORK/want" "$WORK/have"; then
+        log "collection unchanged"
+        return
+    fi
+    t=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    list=$(sed "s/.*/'&'/" "$WORK/want" | tr '\n' ',' | sed 's/,$//')
+    sql="begin immediate;
+update Shelf set Name = '$SHELF_NAME', InternalName = '$SHELF_NAME', LastModified = '$t', _IsDeleted = 'false', _IsVisible = 'true' where Id = '$SHELF_ID';
+insert into Shelf(CreationDate, Id, InternalName, LastModified, Name, Type, _IsDeleted, _IsVisible, _IsSynced)
+  select '$t', '$SHELF_ID', '$SHELF_NAME', '$t', '$SHELF_NAME', 'UserTag', 'false', 'true', 'false'
+  where not exists (select 1 from Shelf where Id = '$SHELF_ID');
+update ShelfContent set _IsDeleted = 'true', DateModified = '$t'
+  where ShelfName = '$SHELF_NAME' and _IsDeleted = 'false' and ContentId not in ($list);"
+    while read -r cid; do
+        sql="$sql
+update ShelfContent set _IsDeleted = 'false', DateModified = '$t' where ShelfName = '$SHELF_NAME' and ContentId = '$cid';
+insert into ShelfContent(ShelfName, ContentId, DateModified, _IsDeleted, _IsSynced)
+  select '$SHELF_NAME', '$cid', '$t', 'false', 'false'
+  where not exists (select 1 from ShelfContent where ShelfName = '$SHELF_NAME' and ContentId = '$cid');"
+    done < "$WORK/want"
+    sql="$sql
+commit;"
+    guard
+    if ! "$SQLITE" -bail "$DB" ".timeout 5000" "$sql" </dev/null >>"$LOG" 2>&1; then
+        flush
+        fail collection_failed "collection write"
+        return
+    fi
+    flush
+    CHANGED=1
+    check=$("$SQLITE" -readonly "$DB" ".timeout 5000" "pragma integrity_check;" </dev/null 2>>"$LOG")
+    if [ "$check" != ok ]; then
+        fail collection_failed "integrity check after the collection write"
+        return
+    fi
+    log "collection written"
+}
+
+rescan() {
+    if [ -x "$QNDB" ]; then
+        "$QNDB" -m pfmRescanBooksFull </dev/null >>"$LOG" 2>&1 || log "qndb rescan failed"
+    else
+        log "qndb not found: no rescan"
+    fi
+}
+
+upload_status() {
+    {
+        echo "tesseract-status 1"
+        echo "time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "result=$RESULT"
+        echo "downloaded=$DOWNLOADED"
+        echo "deleted=$DELETED"
+        echo "kept_started=$KEPT"
+        echo "db_sha256=$DB_SHA"
+    } > "$WORK/status.txt"
+    dbx_upload /sync/status.txt "$WORK/status.txt" overwrite || log "status upload failed"
+}
+
+keep_log() {
+    guard
+    mkdir -p "$LOGDIR"
+    cp "$LOG" "$LOGDIR/$(date -u +%Y%m%dT%H%M%SZ).log"
+    ls -1 "$LOGDIR" | grep -E '^[0-9]{8}T[0-9]{6}Z\.log$' | sort -r | tail -n +6 | while read -r f; do
+        rm -f "$LOGDIR/$f"
+    done
+    flush
+    rm -f "$LOG"
+}
+
+# --- main ----------------------------------------------------------------------
+
+mkdir -p "$TMP"
+trap cleanup EXIT
+trap on_stop TERM INT
+
+# 1. lock
+if ! take_lock; then
+    rm -f "$LOG"
+    exit 0
+fi
+log "start"
+
+# 2. USB guard
+if ! onboard_rw; then
+    log "/mnt/onboard is not mounted read-write: exit"
+    exit 0
+fi
+start_watcher
+mkdir "$WORK" || exit 1
+
+# 3. network
+i=0
+until ping -c 1 -w 3 aws.amazon.com >/dev/null 2>&1; do
+    i=$((i + 1))
+    if [ $i -gt 60 ]; then
+        log "no network: exit"
+        exit 1
+    fi
+    sleep 1
+done
+
+# 4. token
+if [ ! -f "$CONFIG" ]; then
+    guard
+    mkdir -p "$HOME_DIR"
+    cp "$PKG/config.tmpl" "$CONFIG"
+    flush
+    log "config template written: fill in the Dropbox keys"
+    exit 0
+fi
+get_token || exit 1
+
+# 5. manifest and up next
+if dbx_download /sync/manifest.txt "$WORK/manifest.txt"; then
+    check_manifest
+else
+    fail manifest_missing "manifest download"
+fi
+if [ "$MANIFEST_OK" = 1 ]; then
+    if dbx_download /sync/upnext.txt "$WORK/upnext.txt"; then
+        check_upnext
+    else
+        fail upnext_missing "up next download"
+    fi
+fi
+
+# 6. database copy
+copy_database
+
+if [ "$MANIFEST_OK" = 1 ]; then
+    guard
+    mkdir -p "$BOOKS" "$DLTMP"
+    rm -f "$DLTMP"/*.part
+    load_state
+    # 7. downloads
+    sync_books
+    # 8. deletes
+    if [ "$COPY_OK" = 1 ]; then
+        delete_dropped
+    else
+        log "no delete: the database copy is not saved"
+    fi
+    # 9. Up next
+    [ "$UPNEXT_OK" = 1 ] && write_collection
+fi
+
+# 10. rescan
+[ "$CHANGED" = 1 ] && rescan
+
+# 11. status and log
+upload_status
+log "done: $RESULT"
+keep_log
+exit 0

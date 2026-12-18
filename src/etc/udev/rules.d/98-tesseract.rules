@@ -1,0 +1,4 @@
+KERNEL=="wlan*", ACTION=="add", RUN+="/usr/local/tesseract/udev_wifi.sh"
+# USB plug: the event is not checked on a device. The MobileRead wiki "Kobo Touch Hacking" names
+# the firmware hooks /usr/local/Kobo/udev/plug and /usr/local/Kobo/udev/ac (power supply events).
+SUBSYSTEM=="power_supply", ACTION=="change", RUN+="/usr/local/tesseract/udev_usb.sh"

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Records each call with the number of books on the fake onboard storage.
+n=$(ls "$TESSERACT_ROOT/mnt/onboard/tesseract" 2>/dev/null | grep -c '')
+echo "sync books=$n" >> "$FAKE_DBX/sync.log"
