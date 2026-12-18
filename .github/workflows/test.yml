@@ -59,3 +59,19 @@ jobs:
             cd repo
             ./local_test.sh yandexdisk true
             
+
+  tesseract:
+    name: Test the Tesseract sync
+    runs-on: ubuntu-latest
+    steps:
+        - name: Checkout repository
+          uses: actions/checkout@v4
+
+        - name: Install busybox and sqlite3
+          run: sudo apt-get update && sudo apt-get install -y busybox sqlite3
+
+        - name: Run the tests under busybox sh with busybox tools
+          run: |
+            mkdir -p "$RUNNER_TEMP/busybox"
+            busybox --install -s "$RUNNER_TEMP/busybox"
+            PATH="$RUNNER_TEMP/busybox:$PATH" TEST_SH="busybox sh" busybox sh tests/tesseract/run.sh

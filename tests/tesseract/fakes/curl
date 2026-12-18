@@ -1,0 +1,65 @@
+#!/bin/sh
+# Fake of the bundled curl for the Dropbox calls of sync.sh.
+# State in $FAKE_DBX: files/<path>, ids/<id without "id:">, token, refresh, appkey.
+# Switches in $FAKE_DBX: fail_upload, hang_download.
+FIX=$FAKE_DBX/fixtures
+printf '%s\n' "$*" >> "$FAKE_DBX/argv.log"
+echo $$ > "$FAKE_DBX/curl.pid"
+
+out=; data=; url=; auth=; arg=
+while [ $# -gt 0 ]; do
+    case $1 in
+        -o) out=$2; shift ;;
+        -d|--data|--data-binary) data=$2; shift ;;
+        -H|--header)
+            case $2 in
+                @*) auth=$(cat "${2#@}") ;;
+                Dropbox-API-Arg:*) arg=${2#Dropbox-API-Arg: } ;;
+            esac
+            shift ;;
+        --max-time|--cacert|-X) shift ;;
+        https://*) url=$1 ;;
+    esac
+    shift
+done
+
+http_fail() {
+    echo "curl: (22) The requested URL returned error: $1" >&2
+    exit 22
+}
+apipath() {
+    printf '%s\n' "$arg" | sed -n 's/.*"path": *"\([^"]*\)".*/\1/p'
+}
+
+case $url in
+    https://api.dropbox.com/oauth2/token)
+        case $data in @*) body=$(cat "${data#@}") ;; *) http_fail 400 ;; esac
+        [ "$body" = "grant_type=refresh_token&refresh_token=$(cat "$FAKE_DBX/refresh")&client_id=$(cat "$FAKE_DBX/appkey")" ] || http_fail 400
+        sed "s/<redacted>/$(cat "$FAKE_DBX/token")/" "$FIX/token.json" > "$out"
+        ;;
+    https://content.dropboxapi.com/2/files/download)
+        [ "$auth" = "Authorization: Bearer $(cat "$FAKE_DBX/token")" ] || http_fail 401
+        [ -e "$FAKE_DBX/hang_download" ] && sleep 30
+        p=$(apipath)
+        case $p in
+            id:*) src=$FAKE_DBX/ids/${p#id:} ;;
+            /*) src=$FAKE_DBX/files$p ;;
+            *) http_fail 400 ;;
+        esac
+        [ -f "$src" ] || http_fail 409
+        cat "$src" > "$out"
+        ;;
+    https://content.dropboxapi.com/2/files/upload)
+        [ "$auth" = "Authorization: Bearer $(cat "$FAKE_DBX/token")" ] || http_fail 401
+        [ -e "$FAKE_DBX/fail_upload" ] && http_fail 500
+        p=$(apipath)
+        case $p in /*) ;; *) http_fail 400 ;; esac
+        dst=$FAKE_DBX/files$p
+        case $arg in *'"mode": "add"'*) [ -e "$dst" ] && http_fail 409 ;; esac
+        mkdir -p "$(dirname "$dst")"
+        cat "${data#@}" > "$dst"
+        cp "$FIX/upload.json" "$out"
+        ;;
+    *) http_fail 404 ;;
+esac
+exit 0
