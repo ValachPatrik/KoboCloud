@@ -628,6 +628,58 @@ test_nonprintable_refused() {
     check "state with NUL: logged" grep -q 'state file refused' "$R"/mnt/onboard/.adds/tesseract/logs/*.log
 }
 
+test_printable_fails_closed() {
+    book id:aaa1 first-book.epub 100; manifest; upnext
+    mkdir -p "$T/badtr"
+    # tr fails on the printable check only; other calls go to the real tr
+    {
+        echo '#!/bin/sh'
+        echo 'case "$*" in *040-*) exit 2 ;; esac'
+        echo 'IFS=:; for d in $PATH; do [ -x "$d/tr" ] && ! [ "$d/tr" -ef "$0" ] && exec "$d/tr" "$@"; done; exit 2'
+    } > "$T/badtr/tr"
+    chmod 755 "$T/badtr/tr"
+    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/badtr:$T/bin:$PATH $TEST_SH "$SYNC_SH" > "$T/stdout" 2>&1
+    check "failed tr: manifest refused" [ "$(status result)" = manifest_refused ]
+    check "failed tr: no book" [ -z "$(ls "$R/mnt/onboard/tesseract")" ]
+}
+
+test_drop_count_kept_after_stop() {
+    for i in 1 2 3; do book id:old$i old-$i.epub 100; local_book id:old$i old-$i.epub; done
+    MANIFEST_LINES=
+    manifest 0; upnext
+    mtime=$(head -n 1 "$D/files/sync/manifest.txt" | cut -d' ' -f5)
+    rm "$T/bin/sync"
+    {
+        echo '#!/bin/sh'
+        echo "n=\$(ls '$R/mnt/onboard/tesseract' | grep -c '')"
+        echo "[ \$n -lt 3 ] && echo '/dev/mmcblk0p3 /mnt/onboard vfat ro 0 0' > '$R/proc/mounts'"
+        echo 'exit 0'
+    } > "$T/bin/sync"
+    chmod 755 "$T/bin/sync"
+    run_sync
+    check "stopped after the first delete" [ "$(status result)" = usb_stopped ]
+    check "2 books left" [ "$(ls "$R/mnt/onboard/tesseract" | grep -c '')" = 2 ]
+    check "drop count 1 kept" [ "$(cat "$R/mnt/onboard/.adds/tesseract/drops" 2>/dev/null)" = "$mtime 1" ]
+}
+
+test_name_checked_after_read() {
+    book id:aaa1 first-book.epub 100; manifest; upnext
+    m=$D/files/sync/manifest.txt
+    sed '2s/first-book\.epub$/..\/escape.epub/' "$m" > "$m.new" && mv "$m.new" "$m"
+    mkdir -p "$T/lenient"
+    # a grep whose line check lets every line pass, as busybox grep does for a line with a NUL
+    {
+        echo '#!/bin/sh'
+        echo '[ "$1" = -Evxc ] && { echo 0; exit 1; }'
+        echo 'IFS=:; for d in $PATH; do [ -x "$d/grep" ] && ! [ "$d/grep" -ef "$0" ] && exec "$d/grep" "$@"; done; exit 2'
+    } > "$T/lenient/grep"
+    chmod 755 "$T/lenient/grep"
+    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/lenient:$T/bin:$PATH $TEST_SH "$SYNC_SH" > "$T/stdout" 2>&1
+    check "name refused after read" [ "$(status result)" = manifest_refused ]
+    check "no download" [ "$(downloads)" = 0 ]
+    check "nothing outside the book folder" [ ! -e "$R/mnt/onboard/escape.epub" ]
+}
+
 # --- runner ------------------------------------------------------------------
 
 ALL=$(sed -n 's/^\(test_[a-z_0-9]*\)() {$/\1/p' "$0")

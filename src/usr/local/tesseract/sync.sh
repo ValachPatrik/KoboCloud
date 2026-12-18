@@ -73,9 +73,10 @@ matches() { # matches <value> <ERE without anchors>
     printf '%s\n' "$1" | grep -Eqx "$2"
 }
 
-printable() { # true when the file holds only TAB, LF and 0x20-0x7E; NUL-safe
-    n=$(tr -d '\t\n\040-\176' < "$1" | wc -c)
-    [ $((n)) = 0 ]
+printable() { # true when the file holds only TAB, LF and 0x20-0x7E; NUL-safe, fails closed
+    tr -d '\t\n\040-\176' < "$1" > "$WORK/printable.out" || return 1
+    n=$(wc -c < "$WORK/printable.out") || return 1
+    [ "$(echo $n)" = 0 ]
 }
 
 sqlq() { printf '%s' "$1" | sed "s/'/''/g"; }
@@ -429,18 +430,15 @@ delete_dropped() {
             fi
             guard
             rm -f "$BOOKS/$name"
-            flush
             DELETED=$((DELETED + 1))
             CHANGED=1
+            # the count is on storage before the next delete, so a stop keeps it
+            echo "$MANIFEST_TIME $((used + DELETED))" > "$DROPS.tmp" && mv -f "$DROPS.tmp" "$DROPS"
+            flush
         fi
         state_drop "$name"
     done < "$WORK/dropped"
     save_state
-    if [ $DELETED -gt 0 ]; then
-        guard
-        echo "$MANIFEST_TIME $((used + DELETED))" > "$DROPS.tmp" && mv -f "$DROPS.tmp" "$DROPS"
-        flush
-    fi
 }
 
 write_collection() {
