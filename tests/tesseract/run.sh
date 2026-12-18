@@ -55,6 +55,8 @@ setup() {
     cp "$HERE/fakes/qndb" "$R/usr/bin/qndb"
     ln -s "$HERE/fakes/ping" "$T/bin/ping"
     ln -s "$HERE/fakes/sync" "$T/bin/sync"
+    mkdir -p "$T/bbgrep"
+    ln -s "$HERE/fakes/grep-cstring" "$T/bbgrep/grep"
     printf 'DROPBOX_APP_KEY=%s\nDROPBOX_REFRESH_TOKEN=%s\n' "$APPKEY" "$REFRESH" > "$R/mnt/onboard/.adds/tesseract/config"
     echo "$REFRESH" > "$D/refresh"
     echo "$APPKEY" > "$D/appkey"
@@ -218,16 +220,52 @@ test_upnext_refused() {
     check "no collection" [ "$(sql "select count(*) from Shelf where Name='Up next'")" = 0 ]
 }
 
+fake_cmdline() { # fake_cmdline <pid> <argv...>: a NUL-separated /proc/<pid>/cmdline in the fake root
+    fc_pid=$1; shift
+    mkdir -p "$R/proc/$fc_pid"
+    : > "$R/proc/$fc_pid/cmdline"
+    for fc_arg in "$@"; do printf '%s\000' "$fc_arg" >> "$R/proc/$fc_pid/cmdline"; done
+}
+
 test_lock() {
     book id:aaa1 first-book.epub 100; manifest; upnext
-    mkdir "$R/tmp/tesseract.lock"; echo 1 > "$R/tmp/tesseract.lock/pid"; date +%s > "$R/tmp/tesseract.lock/time"
-    run_sync
-    check "fresh lock: no run" [ ! -e "$D/argv.log" ]
-    check "fresh lock: lock kept" [ -d "$R/tmp/tesseract.lock" ]
-    echo $(( $(date +%s) - 1801 )) > "$R/tmp/tesseract.lock/time"
-    run_sync
-    check "stale lock: run" [ "$(status result)" = ok ]
+    sleep 30 &
+    live=$!
+    mkdir "$R/tmp/tesseract.lock"; echo $live > "$R/tmp/tesseract.lock/pid"
+    echo $(( $(date +%s) - 86400 )) > "$R/tmp/tesseract.lock/time"
+    fake_cmdline $live /bin/sh /usr/local/tesseract/sync.sh
+    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH $TEST_SH "$SYNC_SH" > "$T/stdout" 2>&1
+    check "live sync run holds the lock, also when old: no run" [ ! -e "$D/argv.log" ]
+    check "live lock kept" [ "$(cat "$R/tmp/tesseract.lock/pid")" = $live ]
+    fake_cmdline $live sleep 30
+    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH $TEST_SH "$SYNC_SH" > "$T/stdout" 2>&1
+    check "lock PID is another program: run" [ "$(status result)" = ok ]
     check "lock released" [ ! -e "$R/tmp/tesseract.lock" ]
+    kill $live 2>/dev/null
+    rm -f "$D/files/sync/status.txt"
+    mkdir "$R/tmp/tesseract.lock"; echo 99999 > "$R/tmp/tesseract.lock/pid"
+    sleep 1; run_sync
+    check "lock PID not alive: run" [ "$(status result)" = ok ]
+    rm -f "$D/files/sync/status.txt"
+    mkdir "$R/tmp/tesseract.lock"
+    sleep 1; run_sync
+    check "lock without a PID: run" [ "$(status result)" = ok ]
+}
+
+test_lock_running_never_stale() {
+    book id:aaa1 first-book.epub 100; manifest; upnext
+    : > "$D/hang_download"
+    run_sync &
+    a=$!
+    sleep 2
+    first=$(cat "$R/tmp/tesseract.lock/pid")
+    fake_cmdline "$first" /bin/sh /usr/local/tesseract/sync.sh
+    echo $(( $(date +%s) - 86400 )) > "$R/tmp/tesseract.lock/time"
+    rm "$D/hang_download"
+    run_sync
+    check "second run blocked while the first runs: no status" [ ! -e "$D/files/sync/status.txt" ]
+    check "lock still held by the first run" [ "$(cat "$R/tmp/tesseract.lock/pid" 2>/dev/null)" = "$first" ]
+    kill $a 2>/dev/null; wait $a 2>/dev/null
 }
 
 test_mount() {
@@ -271,7 +309,7 @@ test_usb_rule_stops_run() {
     lp=$(cat "$R/tmp/tesseract.lock/pid")
     mkdir -p "$R/proc/$lp"; printf 'sh\000/usr/local/tesseract/sync.sh\000' > "$R/proc/$lp/cmdline"
     start=$(date +%s)
-    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bin:$PATH POWER_SUPPLY_ONLINE=1 $TEST_SH "$USB_SH"
+    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_ONLINE=1 $TEST_SH "$USB_SH"
     check "USB script does not wait" [ $(( $(date +%s) - start )) -le 1 ]
     i=0; while kill -0 $pid 2>/dev/null && [ $i -lt 8 ]; do sleep 1; i=$((i + 1)); done
     check "run ended" [ $i -lt 8 ]
@@ -287,13 +325,13 @@ test_usb_rule_harmless() {
     mkdir -p "$R/tmp/tesseract.lock" "$R/proc/$other"
     echo $other > "$R/tmp/tesseract.lock/pid"; date +%s > "$R/tmp/tesseract.lock/time"
     printf 'sleep\00030\000' > "$R/proc/$other/cmdline"
-    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bin:$PATH POWER_SUPPLY_ONLINE=1 $TEST_SH "$USB_SH"
+    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_ONLINE=1 $TEST_SH "$USB_SH"
     check "other process with the lock PID not signalled" kill -0 $other
     printf 'sh\000/usr/local/tesseract/sync.sh\000' > "$R/proc/$other/cmdline"
-    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bin:$PATH $TEST_SH "$USB_SH"
+    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH $TEST_SH "$USB_SH"
     check "event without a supply online: no signal" kill -0 $other
     rm -rf "$R/tmp/tesseract.lock"
-    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bin:$PATH POWER_SUPPLY_ONLINE=1 $TEST_SH "$USB_SH"
+    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_ONLINE=1 $TEST_SH "$USB_SH"
     check "no lock: exit 0" [ $? = 0 ]
     kill $other 2>/dev/null
     sleep 1
@@ -510,6 +548,84 @@ test_udev_rules() {
     check "USB rule" grep -q 'RUN+="/usr/local/tesseract/udev_usb.sh"$' "$REPO/src/etc/udev/rules.d/98-tesseract.rules"
     check "NickelMenu items" [ "$(cat "$REPO/src/mnt/onboard/.adds/nm/tesseract")" = "menu_item:main:Tesseract: sync now:cmd_spawn:quiet:/bin/sh /usr/local/tesseract/sync.sh
 menu_item:main:Tesseract: flush:cmd_spawn:quiet:sync" ]
+}
+
+test_drop_cap_per_manifest() {
+    for i in 1 2 3 4 5 6; do book id:old$i old-$i.epub 100; local_book id:old$i old-$i.epub; done
+    MANIFEST_LINES=
+    manifest 0; upnext
+    run_sync
+    check "run 1 deletes 3" [ "$(status deleted)" = 3 ]
+    sleep 1; run_sync
+    check "run 2, same manifest: deletes 0" [ "$(status deleted)" = 0 ]
+    check "run 2: result drop_capped" [ "$(status result)" = drop_capped ]
+    check "3 books left" [ "$(ls "$R/mnt/onboard/tesseract" | grep -c '')" = 3 ]
+    sleep 1; manifest 0
+    sleep 1; run_sync
+    check "new manifest version: 3 more deleted" [ "$(status deleted)" = 3 ]
+}
+
+test_collection_read_failed() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    rm "$R/usr/local/tesseract/sqlite3"
+    {
+        echo '#!/bin/sh'
+        echo 'for a in "$@"; do case $a in *"select ContentId from ShelfContent"*) echo "Error: database is locked" >&2; exit 5 ;; esac; done'
+        echo "exec $(command -v sqlite3) \"\$@\""
+    } > "$R/usr/local/tesseract/sqlite3"
+    chmod 755 "$R/usr/local/tesseract/sqlite3"
+    run_sync
+    check "result collection_failed" [ "$(status result)" = collection_failed ]
+    check "no collection write" [ "$(sql "select count(*) from Shelf where Name='Up next'")" = 0 ]
+}
+
+test_sql_safe_mode() {
+    book id:bbb2 second-book.epub 100
+    local_book id:bbb2 second-book.epub
+    MANIFEST_LINES=
+    book id:aaa1 first-book.epub 100
+    book id:bbb2 second-book.epub 120
+    manifest; upnext first-book.epub
+    rm "$R/usr/local/tesseract/sqlite3"
+    {
+        echo '#!/bin/sh'
+        echo 'case " $* " in *" -safe "*|*".backup "*|*"delete from user; vacuum;"*) ;; *) echo "sqlite3 call without -safe: $*" >> "$UNSAFE_LOG"; exit 1 ;; esac'
+        echo "exec $(command -v sqlite3) \"\$@\""
+    } > "$R/usr/local/tesseract/sqlite3"
+    chmod 755 "$R/usr/local/tesseract/sqlite3"
+    UNSAFE_LOG=$T/unsafe; export UNSAFE_LOG
+    run_sync
+    check "every query with Dropbox text runs with -safe" [ ! -e "$T/unsafe" ]
+    check "result ok" [ "$(status result)" = ok ]
+}
+
+put_byte() { # put_byte <file> <text> <python bytes literal to add after the text>
+    python3 -c 'import sys; p = sys.argv[1]; d = open(p, "rb").read(); t = sys.argv[2].encode(); open(p, "wb").write(d.replace(t + b"\n", t + eval(sys.argv[3]) + b"\n"))' "$1" "$2" "$3"
+}
+
+test_nonprintable_refused() {
+    book id:aaa1 first-book.epub 100
+    manifest; upnext first-book.epub
+    put_byte "$D/files/sync/manifest.txt" first-book.epub 'b"\x00x"'
+    run_sync
+    check "manifest with NUL: manifest_refused" [ "$(status result)" = manifest_refused ]
+    check "manifest with NUL: no book" [ -z "$(ls "$R/mnt/onboard/tesseract")" ]
+    setup nonprintable_upnext
+    book id:aaa1 first-book.epub 100
+    manifest; upnext first-book.epub
+    put_byte "$D/files/sync/upnext.txt" first-book.epub 'b"\x01"'
+    run_sync
+    check "up next with a control byte: upnext_refused" [ "$(status result)" = upnext_refused ]
+    setup nonprintable_state
+    book id:old1 old-book.epub 100
+    local_book id:old1 old-book.epub
+    put_byte "$R/mnt/onboard/.adds/tesseract/state" old-book.epub 'b"\x00"'
+    MANIFEST_LINES=
+    book id:aaa1 first-book.epub 100
+    manifest; upnext
+    run_sync
+    check "state with NUL: refused, so the dropped book is not deleted" [ -f "$R/mnt/onboard/tesseract/old-book.epub" ]
+    check "state with NUL: logged" grep -q 'state file refused' "$R"/mnt/onboard/.adds/tesseract/logs/*.log
 }
 
 # --- runner ------------------------------------------------------------------

@@ -10,6 +10,7 @@ HOME_DIR=$ONBOARD/.adds/tesseract
 CONFIG=$HOME_DIR/config
 STATE=$HOME_DIR/state
 DBHASH=$HOME_DIR/db_hash
+DROPS=$HOME_DIR/drops
 DLTMP=$HOME_DIR/tmp
 LOGDIR=$HOME_DIR/logs
 DB=$ONBOARD/.kobo/KoboReader.sqlite
@@ -30,7 +31,6 @@ TOKEN_URL=https://api.dropbox.com/oauth2/token
 CONTENT_URL=https://content.dropboxapi.com/2/files
 SHELF_NAME="Up next"
 SHELF_ID=5e5ea7c7-7e55-4ac7-9c0b-0b0c0b0c0001
-STALE_SECONDS=1800
 BLOCK=4194304
 MAX_DROPS=3
 
@@ -51,6 +51,7 @@ COPY_OK=0
 MANIFEST_OK=0
 UPNEXT_OK=0
 DROP_ALLOWED=0
+MANIFEST_TIME=
 CHANGED=0
 HAVE_TOKEN=0
 CURL_PID=
@@ -72,6 +73,13 @@ matches() { # matches <value> <ERE without anchors>
     printf '%s\n' "$1" | grep -Eqx "$2"
 }
 
+printable() { # true when the file holds only TAB, LF and 0x20-0x7E; NUL-safe
+    n=$(tr -d '\t\n\040-\176' < "$1" | wc -c)
+    [ $((n)) = 0 ]
+}
+
+sqlq() { printf '%s' "$1" | sed "s/'/''/g"; }
+
 onboard_rw() {
     opts=$(awk '$2 == "/mnt/onboard" { o = $4 } END { print o }' "$MOUNTS" 2>/dev/null)
     case ",$opts," in *,rw,*) return 0 ;; esac
@@ -86,18 +94,26 @@ flush() { sync; }
 
 # --- lock, stop and cleanup ----------------------------------------------------
 
-take_lock() {
+is_sync_pid() { # true when the PID is a live run of this script
+    matches "$1" '[0-9]+' && kill -0 "$1" 2>/dev/null \
+        && tr '\0' ' ' < "$ROOT/proc/$1/cmdline" 2>/dev/null | grep -q 'tesseract/sync.sh'
+}
+
+take_lock() { # a lock is stale only when its PID is not a live run of this script
     if ! mkdir "$LOCK" 2>/dev/null; then
-        t=$(cat "$LOCK/time" 2>/dev/null)
-        matches "$t" '[0-9]+' || return 1
-        [ $(( $(date +%s) - t )) -gt $STALE_SECONDS ] || return 1
+        pid=$(cat "$LOCK/pid" 2>/dev/null)
+        if [ -z "$pid" ]; then
+            # the other run can be between its mkdir and its PID write
+            sleep 1
+            pid=$(cat "$LOCK/pid" 2>/dev/null)
+        fi
+        is_sync_pid "$pid" && return 1
         log "stale lock removed"
         rm -rf "$LOCK"
         mkdir "$LOCK" 2>/dev/null || return 1
     fi
     OWN_LOCK=1
     echo $$ > "$LOCK/pid"
-    date +%s > "$LOCK/time"
 }
 
 cleanup() {
@@ -212,6 +228,10 @@ file_size() { s=$(wc -c < "$1"); echo $((s)); }
 
 check_manifest() { # sets MANIFEST_OK and DROP_ALLOWED; body lines go to $WORK/manifest.body
     f=$WORK/manifest.txt
+    if ! printable "$f"; then
+        fail manifest_refused "manifest has a byte outside printable ASCII"
+        return
+    fi
     header=$(head -n 1 "$f")
     if ! matches "$header" "tesseract-manifest 1 $COUNT_RE [01] $TIME_RE"; then
         fail manifest_refused "manifest header"
@@ -234,11 +254,16 @@ check_manifest() { # sets MANIFEST_OK and DROP_ALLOWED; body lines go to $WORK/m
         return
     fi
     DROP_ALLOWED=$4
+    MANIFEST_TIME=$5
     MANIFEST_OK=1
 }
 
 check_upnext() { # needs a checked manifest; names go to $WORK/upnext.body
     f=$WORK/upnext.txt
+    if ! printable "$f"; then
+        fail upnext_refused "up next has a byte outside printable ASCII"
+        return
+    fi
     header=$(head -n 1 "$f")
     if ! matches "$header" "tesseract-upnext 1 $COUNT_RE $TIME_RE"; then
         fail upnext_refused "up next header"
@@ -264,8 +289,11 @@ check_upnext() { # needs a checked manifest; names go to $WORK/upnext.body
 # --- state ---------------------------------------------------------------------
 
 load_state() { # keeps only valid lines: the state file is on FAT and can be edited
-    if [ -f "$STATE" ]; then
-        tr -d '\r' < "$STATE" | grep -Ex "$ID_RE$TAB$HASH_RE$TAB$NAME_RE" > "$WORK/state"
+    if [ -f "$STATE" ] && ! printable "$STATE"; then
+        log "state file refused: a byte outside printable ASCII; local books are hashed"
+        : > "$WORK/state"
+    elif [ -f "$STATE" ]; then
+        grep -Ex "$ID_RE$TAB$HASH_RE$TAB$NAME_RE" "$STATE" > "$WORK/state"
     else
         log "no state file: local books are hashed"
         : > "$WORK/state"
@@ -295,8 +323,8 @@ save_state() {
 # --- steps ---------------------------------------------------------------------
 
 has_progress() { # true when the database shows progress, or when the query fails
-    n=$("$SQLITE" -readonly "$DB" ".timeout 5000" \
-        "select count(*) from content where ContentID = 'file://$DEVICE_BOOKS/$1' and ContentType = 6 and (ReadStatus > 0 or ___PercentRead > 0);" \
+    n=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" \
+        "select count(*) from content where ContentID = 'file://$DEVICE_BOOKS/$(sqlq "$1")' and ContentType = 6 and (ReadStatus > 0 or ___PercentRead > 0);" \
         </dev/null 2>>"$LOG") || return 0
     [ "$n" != 0 ]
 }
@@ -357,6 +385,11 @@ download_book() { # download_book <id> <size> <hash> <name>
 
 sync_books() {
     while IFS="$TAB" read -r id size hash name; do
+        if ! matches "$id" "$ID_RE" || ! matches "$size" "$SIZE_RE" \
+            || ! matches "$hash" "$HASH_RE" || ! matches "$name" "$NAME_RE"; then
+            fail manifest_refused "manifest line after read"
+            continue
+        fi
         local_file=$BOOKS/$name
         cur=$(state_hash "$name")
         if [ -z "$cur" ] && [ -f "$local_file" ]; then
@@ -382,10 +415,16 @@ sync_books() {
 delete_dropped() {
     awk -F"$TAB" 'NR == FNR { if (FNR > 1) m[$4] = 1; next } !($3 in m) { print $3 }' \
         "$WORK/manifest.txt" "$WORK/state" > "$WORK/dropped"
+    used=0
+    if [ -f "$DROPS" ]; then
+        read -r drop_time drop_count < "$DROPS"
+        [ "$drop_time" = "$MANIFEST_TIME" ] && matches "$drop_count" '[0-9]+' && used=$drop_count
+    fi
     while read -r name; do
+        matches "$name" "$NAME_RE" || continue
         if [ -f "$BOOKS/$name" ]; then
-            if [ "$DROP_ALLOWED" != 1 ] && [ $DELETED -ge $MAX_DROPS ]; then
-                fail drop_capped "more than $MAX_DROPS drops without drop-allowed"
+            if [ "$DROP_ALLOWED" != 1 ] && [ $((used + DELETED)) -ge $MAX_DROPS ]; then
+                fail drop_capped "more than $MAX_DROPS drops for this manifest without drop-allowed"
                 break
             fi
             guard
@@ -397,26 +436,34 @@ delete_dropped() {
         state_drop "$name"
     done < "$WORK/dropped"
     save_state
+    if [ $DELETED -gt 0 ]; then
+        guard
+        echo "$MANIFEST_TIME $((used + DELETED))" > "$DROPS.tmp" && mv -f "$DROPS.tmp" "$DROPS"
+        flush
+    fi
 }
 
 write_collection() {
     awk -F"$TAB" 'NR == FNR { s[$3] = 1; next } ($1 in s) { print }' "$WORK/state" "$WORK/upnext.body" \
-        | while read -r name; do [ -f "$BOOKS/$name" ] && echo "file://$DEVICE_BOOKS/$name"; done \
+        | while read -r name; do
+            matches "$name" "$NAME_RE" && [ -f "$BOOKS/$name" ] && echo "file://$DEVICE_BOOKS/$name"
+        done \
         | LC_ALL=C sort > "$WORK/want"
-    if ! "$SQLITE" -readonly "$DB" ".timeout 5000" \
+    if ! "$SQLITE" -safe -readonly "$DB" ".timeout 5000" \
         "select ContentId from ShelfContent where ShelfName = '$SHELF_NAME' and _IsDeleted = 'false';" \
-        </dev/null 2>>"$LOG" | LC_ALL=C sort > "$WORK/have"; then
+        </dev/null > "$WORK/have.raw" 2>>"$LOG" \
+        || ! shelf=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" \
+        "select count(*) from Shelf where Id = '$SHELF_ID' and _IsDeleted = 'false';" </dev/null 2>>"$LOG"); then
         fail collection_failed "collection read"
         return
     fi
-    shelf=$("$SQLITE" -readonly "$DB" ".timeout 5000" \
-        "select count(*) from Shelf where Id = '$SHELF_ID' and _IsDeleted = 'false';" </dev/null 2>>"$LOG")
+    LC_ALL=C sort "$WORK/have.raw" > "$WORK/have"
     if [ "$shelf" = 1 ] && cmp -s "$WORK/want" "$WORK/have"; then
         log "collection unchanged"
         return
     fi
     t=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    list=$(sed "s/.*/'&'/" "$WORK/want" | tr '\n' ',' | sed 's/,$//')
+    list=$(sed "s/'/''/g; s/.*/'&'/" "$WORK/want" | tr '\n' ',' | sed 's/,$//')
     sql="begin immediate;
 update Shelf set Name = '$SHELF_NAME', InternalName = '$SHELF_NAME', LastModified = '$t', _IsDeleted = 'false', _IsVisible = 'true' where Id = '$SHELF_ID';
 insert into Shelf(CreationDate, Id, InternalName, LastModified, Name, Type, _IsDeleted, _IsVisible, _IsSynced)
@@ -425,6 +472,7 @@ insert into Shelf(CreationDate, Id, InternalName, LastModified, Name, Type, _IsD
 update ShelfContent set _IsDeleted = 'true', DateModified = '$t'
   where ShelfName = '$SHELF_NAME' and _IsDeleted = 'false' and ContentId not in ($list);"
     while read -r cid; do
+        cid=$(sqlq "$cid")
         sql="$sql
 update ShelfContent set _IsDeleted = 'false', DateModified = '$t' where ShelfName = '$SHELF_NAME' and ContentId = '$cid';
 insert into ShelfContent(ShelfName, ContentId, DateModified, _IsDeleted, _IsSynced)
@@ -434,14 +482,14 @@ insert into ShelfContent(ShelfName, ContentId, DateModified, _IsDeleted, _IsSync
     sql="$sql
 commit;"
     guard
-    if ! "$SQLITE" -bail "$DB" ".timeout 5000" "$sql" </dev/null >>"$LOG" 2>&1; then
+    if ! "$SQLITE" -safe -bail "$DB" ".timeout 5000" "$sql" </dev/null >>"$LOG" 2>&1; then
         flush
         fail collection_failed "collection write"
         return
     fi
     flush
     CHANGED=1
-    check=$("$SQLITE" -readonly "$DB" ".timeout 5000" "pragma integrity_check;" </dev/null 2>>"$LOG")
+    check=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" "pragma integrity_check;" </dev/null 2>>"$LOG")
     if [ "$check" != ok ]; then
         fail collection_failed "integrity check after the collection write"
         return

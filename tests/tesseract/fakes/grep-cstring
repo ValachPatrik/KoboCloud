@@ -1,0 +1,16 @@
+#!/bin/sh
+# Copies busybox grep in its default config for "grep -q PATTERN [FILE]": each line is
+# matched as a C string, so it ends at the first NUL (busybox grep.c: xmalloc_fgetline, regexec).
+# Other calls go to the next grep in PATH.
+if [ "$1" != -q ]; then
+    IFS=:
+    for d in $PATH; do
+        [ -x "$d/grep" ] && ! [ "$d/grep" -ef "$0" ] && exec "$d/grep" "$@"
+    done
+    exit 2
+fi
+exec python3 -c '
+import re, sys
+src = sys.stdin.buffer if sys.argv[2] == "-" else open(sys.argv[2], "rb")
+lines = src.read().split(b"\n")
+sys.exit(0 if any(re.search(sys.argv[1].encode(), l.split(b"\0")[0]) for l in lines) else 1)' "$2" "${3:--}"
