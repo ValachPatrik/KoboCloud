@@ -91,9 +91,10 @@ manifest() { # manifest [drop-allowed]: writes the manifest from the book lines
 upnext() { # upnext <name...>
     { echo "tesseract-upnext 1 $# $(now_iso)"; for n in "$@"; do echo "$n"; done; } > "$D/files/sync/upnext.txt"
 }
-collections() { # collections <"collection<TAB>local name"...>
-    { echo "tesseract-collections 1 $# $(now_iso)"; for n in "$@"; do echo "$n"; done; } > "$D/files/sync/collections.txt"
+collections() { # collections <"id<TAB>op<TAB>shelf<TAB>arg"...>
+    { echo "tesseract-collections 2 $# $(now_iso)"; for n in "$@"; do echo "$n"; done; } > "$D/files/sync/collections.txt"
 }
+ch() { printf '%s\t%s\t%s\t%s' "$1" "$2" "$3" "$4"; } # ch <id> <op> <shelf> <arg>: one change line
 shelf_uuid() { # independent shelf id: the first 32 hex digits of sha256("tesseract-shelf " + name), UUID-shaped
     python3 -c '
 import hashlib, sys
@@ -103,7 +104,9 @@ print("-".join((h[:8], h[8:12], h[12:16], h[16:20], h[20:])))' "$1"
 live_books() { # live_books <shelf name>: live ContentIds of the shelf, space-separated
     sql "select ContentId from ShelfContent where ShelfName='$1' and _IsDeleted='false' order by 1" | tr '\n' ' '
 }
-SHELVES_FILE=mnt/onboard/.adds/tesseract/shelves
+LAST_FILE=mnt/onboard/.adds/tesseract/collections.last
+SKIP_FILE=mnt/onboard/.adds/tesseract/collections.skipped
+modified() { sql "select LastModified from Shelf where Name='$1'"; } # modified <shelf name>
 local_book() { # local_book <id> <name>: the Kobo already has the remote book, and the state lists it
     cp "$T/books/$2" "$R/mnt/onboard/tesseract/$2"
     printf '%s\t%s\t%s\n' "$1" "$(dropbox_hash "$T/books/$2")" "$2" >> "$R/mnt/onboard/.adds/tesseract/state"
@@ -123,8 +126,18 @@ db_uploads() { ls "$D/files/sync/db" 2>/dev/null | grep -c ''; }
 test_status_format() {
     book id:aaa1 first-book.epub 1000; manifest; upnext
     run_sync
-    check "status header" [ "$(head -n 1 "$D/files/sync/status.txt")" = "tesseract-status 1" ]
-    check "status keys in order" [ "$(sed 1d "$D/files/sync/status.txt" | cut -d= -f1 | tr '\n' ' ')" = "time result downloaded deleted kept_started db_sha256 " ]
+    check "status header" [ "$(head -n 1 "$D/files/sync/status.txt")" = "tesseract-status 2" ]
+    check "status keys in order" [ "$(sed 1d "$D/files/sync/status.txt" | cut -d= -f1 | tr '\n' ' ')" = "time result downloaded deleted kept_started db_sha256 collections_last collections_skipped writes_last writes_skipped " ]
+    check "status content" [ "$(sed '/^time=/d; /^db_sha256=/d' "$D/files/sync/status.txt")" = "tesseract-status 2
+result=ok
+downloaded=1
+deleted=0
+kept_started=0
+collections_last=0
+collections_skipped=-
+writes_last=0
+writes_skipped=-" ]
+    check "db_sha256 format" sh -c "echo '$(status db_sha256)' | grep -Eq '^[0-9a-f]{64}$'"
     check "result ok" [ "$(status result)" = ok ]
     check "downloaded 1" [ "$(status downloaded)" = 1 ]
     check "time format" sh -c "echo '$(status time)' | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'"
@@ -599,7 +612,7 @@ test_sql_safe_mode() {
     book id:aaa1 first-book.epub 100
     book id:bbb2 second-book.epub 120
     manifest; upnext first-book.epub
-    collections "Business${TAB}first-book.epub"
+    collections "$(ch 1 add Business first-book.epub)"
     rm "$R/usr/local/tesseract/sqlite3"
     {
         echo '#!/bin/sh'
@@ -620,16 +633,17 @@ test_collections_missing() {
     check "no collections file: result ok" [ "$(status result)" = ok ]
     check "Up next written" [ "$(live_books 'Up next')" = "file:///mnt/onboard/tesseract/first-book.epub " ]
     check "only Up next and the user shelf" [ "$(sql "select Name from Shelf order by 1" | tr '\n' ' ')" = "Other Up next " ]
-    check "no shelf list" [ ! -e "$R/$SHELVES_FILE" ]
+    check "no last id file" [ ! -e "$R/$LAST_FILE" ]
+    check "collections_last 0" [ "$(status collections_last)" = 0 ]
 }
 
-test_collections_written() {
+test_collections_add() {
     book id:aaa1 first-book.epub 100
     book id:bbb2 second-book.epub 100
     book id:ccc3 third-book.pdf 100
     manifest; upnext third-book.pdf
-    collections "Business${TAB}first-book.epub" "Self Help & Mind-set${TAB}second-book.epub" \
-        "Business${TAB}third-book.pdf" "Self Help & Mind-set${TAB}first-book.epub"
+    collections "$(ch 1 add Business first-book.epub)" "$(ch 2 add 'Self Help & Mind-set' second-book.epub)" \
+        "$(ch 3 add Business third-book.pdf)" "$(ch 4 add 'Self Help & Mind-set' first-book.epub)"
     run_sync
     check "result ok" [ "$(status result)" = ok ]
     b=$(shelf_uuid Business); s=$(shelf_uuid "Self Help & Mind-set")
@@ -638,29 +652,111 @@ test_collections_written() {
     check "Business books" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub file:///mnt/onboard/tesseract/third-book.pdf " ]
     check "second shelf books" [ "$(live_books 'Self Help & Mind-set')" = "file:///mnt/onboard/tesseract/first-book.epub file:///mnt/onboard/tesseract/second-book.epub " ]
     check "Up next written" [ "$(live_books 'Up next')" = "file:///mnt/onboard/tesseract/third-book.pdf " ]
-    check "user shelf untouched" [ "$(sql "select count(*) from ShelfContent where ShelfName='Other' and _IsDeleted='false'")" = 1 ]
-    check "shelf list: name TAB id" [ "$(sort "$R/$SHELVES_FILE")" = "$(printf 'Business\t%s\nSelf Help & Mind-set\t%s' "$b" "$s")" ]
-    check "no temp shelf list left" [ ! -e "$R/$SHELVES_FILE.tmp" ]
+    check "user shelf untouched" [ "$(live_books Other)" = "file:///mnt/onboard/tesseract/keep-me.epub " ]
+    check "last id saved" [ "$(cat "$R/$LAST_FILE")" = 4 ]
+    check "no temp files left" [ -z "$(ls "$R/mnt/onboard/.adds/tesseract" | grep '\.tmp$')" ]
+    check "status collections_last 4" [ "$(status collections_last)" = 4 ]
+    check "status collections_skipped -" [ "$(status collections_skipped)" = - ]
+    up=$(modified 'Up next'); biz=$(modified Business)
+    sleep 1; run_sync
+    check "no new id: Business not written" [ "$(modified Business)" = "$biz" ]
+    check "no new id: Up next not written" [ "$(modified 'Up next')" = "$up" ]
+    check "no new id: no rescan" [ "$(grep -c '' "$D/qndb.log")" = 1 ]
+    collections "$(ch 4 add 'Self Help & Mind-set' first-book.epub)" "$(ch 5 add bUSINESS second-book.epub)" "$(ch 6 add Business first-book.epub)"
+    sleep 1; run_sync
+    check "name matched in any case: one shelf" [ "$(sql "select count(*) from Shelf where lower(Name)='business'")" = 1 ]
+    check "book added to the matched shelf" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub file:///mnt/onboard/tesseract/second-book.epub file:///mnt/onboard/tesseract/third-book.pdf " ]
+    check "add of a present book: no duplicate row" [ "$(sql "select count(*) from ShelfContent where ShelfName='Business'")" = 3 ]
+    check "last id 6" [ "$(cat "$R/$LAST_FILE")" = 6 ]
 }
 
-test_collections_unchanged() {
+test_collections_name_41_characters() {
+    name41="Abcdefghijklmnopqrstuvwxyz abcdefghijklmn"
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    collections "$(ch 1 add "$name41" first-book.epub)"
+    run_sync
+    check "41 characters: result ok" [ "$(status result)" = ok ]
+    check "41 characters: shelf written" [ "$(live_books "$name41")" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+}
+
+test_collections_remove() {
     book id:aaa1 first-book.epub 100
     book id:bbb2 second-book.epub 100
     manifest; upnext first-book.epub
-    collections "Business${TAB}first-book.epub" "Fiction${TAB}second-book.epub"
+    collections "$(ch 1 add Business first-book.epub)" "$(ch 2 add Business second-book.epub)"
     run_sync
-    up=$(sql "select LastModified from Shelf where Name='Up next'")
-    biz=$(sql "select LastModified from Shelf where Name='Business'")
-    sleep 1
+    collections "$(ch 3 remove Business first-book.epub)" "$(ch 4 remove Business third-book.epub)"
+    sleep 1; run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "book taken off" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/second-book.epub " ]
+    check "row marked deleted" [ "$(sql "select _IsDeleted from ShelfContent where ShelfName='Business' and ContentId='file:///mnt/onboard/tesseract/first-book.epub'")" = true ]
+    check "remove of a book not on the shelf: no skip" [ "$(status collections_skipped)" = - ]
+    check "last id 4" [ "$(status collections_last)" = 4 ]
+    stamp=$(sql "select DateModified from ShelfContent where ShelfName='Business' and ContentId='file:///mnt/onboard/tesseract/first-book.epub'")
+    collections "$(ch 5 remove BUSINESS first-book.epub)"
+    sleep 1; run_sync
+    check "remove of an absent book: no write" [ "$(sql "select DateModified from ShelfContent where ShelfName='Business' and ContentId='file:///mnt/onboard/tesseract/first-book.epub'")" = "$stamp" ]
+    check "last id 5" [ "$(cat "$R/$LAST_FILE")" = 5 ]
+}
+
+test_collections_rename() {
+    book id:aaa1 first-book.epub 100
+    book id:bbb2 second-book.epub 100
+    manifest; upnext first-book.epub
+    collections "$(ch 1 add Business first-book.epub)" "$(ch 2 add Business second-book.epub)"
     run_sync
-    check "same rows: Business not written" [ "$(sql "select LastModified from Shelf where Name='Business'")" = "$biz" ]
-    check "same rows: Up next not written" [ "$(sql "select LastModified from Shelf where Name='Up next'")" = "$up" ]
-    check "same rows: no rescan on the second run" [ "$(grep -c '' "$D/qndb.log")" = 1 ]
-    collections "Business${TAB}first-book.epub" "Business${TAB}second-book.epub" "Fiction${TAB}second-book.epub"
-    sleep 1
+    b=$(shelf_uuid Business)
+    # a deleted shelf of the new name left a row behind
+    sql "insert into ShelfContent values('Work','file:///mnt/onboard/tesseract/first-book.epub','2026-01-01T00:00:00Z','true','true')"
+    collections "$(ch 3 rename business Work)"
+    sleep 1; run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "shelf renamed, same id" [ "$(sql "select Name || ' ' || InternalName || ' ' || _IsDeleted from Shelf where Id='$b'")" = "Work Work false" ]
+    check "rows moved to the new name" [ "$(live_books Work)" = "file:///mnt/onboard/tesseract/first-book.epub file:///mnt/onboard/tesseract/second-book.epub " ]
+    check "no live rows under the old name" [ -z "$(live_books Business)" ]
+    check "one Work row per book" [ "$(sql "select count(*) from ShelfContent where ShelfName='Work'")" = 2 ]
+    stamp=$(modified Work)
+    collections "$(ch 4 rename Work Work)" "$(ch 5 rename Business Fiction)"
+    sleep 1; run_sync
+    check "rename to the same name: no write" [ "$(modified Work)" = "$stamp" ]
+    check "rename of a missing shelf: no shelf" [ "$(sql "select count(*) from Shelf where Name='Fiction'")" = 0 ]
+    check "rename of a missing shelf: applied" [ "$(status collections_skipped)" = - ]
+    collections "$(ch 6 rename Work WORK)"
+    sleep 1; run_sync
+    check "case change: renamed" [ "$(sql "select Name from Shelf where Id='$b'")" = WORK ]
+    check "case change: rows moved" [ "$(live_books WORK)" = "file:///mnt/onboard/tesseract/first-book.epub file:///mnt/onboard/tesseract/second-book.epub " ]
+}
+
+test_collections_delete() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    collections "$(ch 1 add Business first-book.epub)"
     run_sync
-    check "category changed: Business has 2 books" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub file:///mnt/onboard/tesseract/second-book.epub " ]
-    check "category changed: Up next not written" [ "$(sql "select LastModified from Shelf where Name='Up next'")" = "$up" ]
+    b=$(shelf_uuid Business)
+    collections "$(ch 2 delete Business -)"
+    sleep 1; run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "shelf marked deleted" [ "$(sql "select _IsDeleted from Shelf where Id='$b'")" = true ]
+    check "no live rows" [ -z "$(live_books Business)" ]
+    check "rows marked deleted" [ "$(sql "select count(*) from ShelfContent where ShelfName='Business' and _IsDeleted='true'")" = 1 ]
+    check "user shelf untouched" [ "$(live_books Other)" = "file:///mnt/onboard/tesseract/keep-me.epub " ]
+    stamp=$(modified Business)
+    collections "$(ch 3 delete Business -)"
+    sleep 1; run_sync
+    check "delete of a deleted shelf: no write" [ "$(modified Business)" = "$stamp" ]
+    collections "$(ch 4 add Business first-book.epub)"
+    sleep 1; run_sync
+    check "add after delete: the shelf comes back" [ "$(sql "select Id || ' ' || _IsDeleted from Shelf where Name='Business'")" = "$b false" ]
+    check "add after delete: book on it" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+}
+
+test_collections_add_after_rename() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    collections "$(ch 1 add Business first-book.epub)" "$(ch 2 rename Business Work)" "$(ch 3 add Business first-book.epub)"
+    run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "renamed shelf keeps the derived id" [ "$(sql "select Id from Shelf where Name='Work'")" = "$(shelf_uuid Business)" ]
+    check "new shelf with the id of name and change id" [ "$(sql "select Id from Shelf where Name='Business'")" = "$(shelf_uuid 'Business 3')" ]
+    check "both shelves have the book" [ "$(live_books Business)$(live_books Work)" = "file:///mnt/onboard/tesseract/first-book.epub file:///mnt/onboard/tesseract/first-book.epub " ]
 }
 
 collections_refused_case() { # <description>: the collections file in place must be refused
@@ -669,132 +765,107 @@ collections_refused_case() { # <description>: the collections file in place must
     check "$1: no category shelf" [ "$(sql "select Name from Shelf order by 1" | tr '\n' ' ')" = "Other Up next " ]
     check "$1: Up next written" [ "$(live_books 'Up next')" = "file:///mnt/onboard/tesseract/first-book.epub " ]
     check "$1: books downloaded" [ "$(status downloaded)" = 2 ]
+    check "$1: last id unchanged" [ "$(cat "$R/$LAST_FILE")" = 0 ]
+    check "$1: status collections_last 0" [ "$(status collections_last)" = 0 ]
 }
 
 test_collections_refused() {
-    for c in nonprintable version count name upnext localname notinmanifest dupline dupcase cr notab long long42 digit; do
+    for c in nonprintable version count op id0 idlead id13 name digit long42 upnext upnexttarget localname \
+        renamearg deletearg addarg order dupid cr notab extra; do
         setup "collections_refused_$c"
         book id:aaa1 first-book.epub 100
         book id:bbb2 second-book.epub 100
         manifest; upnext first-book.epub
-        collections "Business${TAB}first-book.epub" "Fiction${TAB}second-book.epub"
+        echo 0 > "$R/$LAST_FILE"
+        collections "$(ch 1 add Business first-book.epub)" "$(ch 2 add Fiction second-book.epub)" \
+            "$(ch 3 rename Fiction Novels)" "$(ch 4 delete Business -)"
         f=$D/files/sync/collections.txt
         edit() { sed "$1" "$f" > "$f.new" && mv "$f.new" "$f"; }
         case $c in
             nonprintable) put_byte "$f" second-book.epub 'b"\x00"' ;;
-            version) edit '1s/^tesseract-collections 1 /tesseract-collections 2 /' ;;
-            count) edit '1s/^tesseract-collections 1 2 /tesseract-collections 1 3 /' ;;
-            name) edit '2s/^Business/Business\/Work/' ;;
-            upnext) edit '2s/^Business/up NEXT/' ;;
+            version) edit '1s/^tesseract-collections 2 /tesseract-collections 1 /' ;;
+            count) edit '1s/^tesseract-collections 2 4 /tesseract-collections 2 5 /' ;;
+            op) edit "2s/${TAB}add${TAB}/${TAB}move${TAB}/" ;;
+            id0) edit "2s/^1${TAB}/0${TAB}/" ;;
+            idlead) edit "3s/^2${TAB}/02${TAB}/" ;;
+            id13) edit "5s/^4${TAB}/1234567890123${TAB}/" ;;
+            name) edit '2s/Business/Business\/Work/' ;;
+            digit) edit '2s/Business/9 Business/' ;;
+            long42) edit '2s/Business/Abcdefghijklmnopqrstuvwxyz abcdefghijklmno/' ;;
+            upnext) edit '2s/Business/up NEXT/' ;;
+            upnexttarget) edit '4s/Novels$/Up Next/' ;;
             localname) edit '3s/second-book\.epub$/Second Book.epub/' ;;
-            notinmanifest) edit '3s/second-book\.epub$/other-book.epub/' ;;
-            dupline) collections "Business${TAB}first-book.epub" "Business${TAB}first-book.epub" ;;
-            dupcase) collections "Business${TAB}first-book.epub" "business${TAB}second-book.epub" ;;
+            renamearg) edit '4s/Novels$/Bad\/Name/' ;;
+            deletearg) edit '5s/-$/x/' ;;
+            addarg) edit '2s/first-book\.epub$/-/' ;;
+            order) edit "3s/^2${TAB}/5${TAB}/" ;;
+            dupid) edit "3s/^2${TAB}/1${TAB}/" ;;
             cr) edit "2s/\$/$(printf '\r')/" ;;
             notab) edit "2s/$TAB/ /" ;;
-            long) edit '2s/^Business/Abcdefghijklmnopqrstuvwxyz abcdefghijklmnop/' ;;
-            long42) edit '2s/^Business/Abcdefghijklmnopqrstuvwxyz abcdefghijklmno/' ;;
-            digit) edit '2s/^Business/9 Business/' ;;
+            extra) edit "2s/\$/${TAB}x/" ;;
         esac
         collections_refused_case "$c"
     done
 }
 
-test_collections_name_41_characters() {
-    name41="Abcdefghijklmnopqrstuvwxyz abcdefghijklmn"
+test_collections_change_skipped() {
+    book id:aaa1 first-book.epub 100
+    book id:bbb2 second-book.epub 100
+    manifest; upnext first-book.epub
+    sql "insert into Shelf values('2026-01-01T00:00:00Z','system-shelf','Kobo Plus','2026-01-01T00:00:00Z','Kobo Plus','SystemTag','false','true','true')"
+    collections "$(ch 1 add Business first-book.epub)" "$(ch 2 add Business not-here.epub)" \
+        "$(ch 3 add 'kobo plus' second-book.epub)" "$(ch 4 add Fiction second-book.epub)" \
+        "$(ch 5 rename Fiction other)" "$(ch 6 rename Business Novels)"
+    run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "other changes applied: Novels" [ "$(live_books Novels)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+    check "other changes applied: Fiction kept its name" [ "$(live_books Fiction)" = "file:///mnt/onboard/tesseract/second-book.epub " ]
+    check "user shelf untouched" [ "$(sql "select Name || ' ' || LastModified || ' ' || _IsDeleted from Shelf where Id='other-shelf'")" = "Other 2026-01-01T00:00:00Z false" ]
+    check "user shelf books untouched" [ "$(live_books Other)" = "file:///mnt/onboard/tesseract/keep-me.epub " ]
+    check "shelf of another type untouched" [ "$(sql "select count(*) from ShelfContent where lower(ShelfName)='kobo plus'")" = 0 ]
+    check "no row for the missing book" [ "$(sql "select count(*) from ShelfContent where ContentId like '%not-here.epub'")" = 0 ]
+    check "skipped ids saved" [ "$(cat "$R/$SKIP_FILE" | tr '\n' ' ')" = "2 3 5 " ]
+    check "status collections_skipped" [ "$(status collections_skipped)" = 2,3,5 ]
+    check "status collections_last" [ "$(status collections_last)" = 6 ]
+}
+
+test_collections_old_ids_skipped() {
     book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
-    collections "$name41${TAB}first-book.epub"
+    echo 5 > "$R/$LAST_FILE"
+    collections "$(ch 4 add Business first-book.epub)" "$(ch 5 add Fiction first-book.epub)" "$(ch 6 add Novels first-book.epub)"
     run_sync
-    check "41 characters: result ok" [ "$(status result)" = ok ]
-    check "41 characters: shelf written" [ "$(live_books "$name41")" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+    check "result ok" [ "$(status result)" = ok ]
+    check "ids at or below the last id not applied" [ "$(sql "select count(*) from Shelf where Name in ('Business','Fiction')")" = 0 ]
+    check "larger id applied" [ "$(live_books Novels)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+    check "last id 6" [ "$(status collections_last)" = 6 ]
+    check "old ids not listed as skipped" [ "$(status collections_skipped)" = - ]
 }
 
-test_collections_name_collision() {
+test_collections_user_edit_kept() {
     book id:aaa1 first-book.epub 100
     book id:bbb2 second-book.epub 100
+    book id:ccc3 third-book.epub 100
     manifest; upnext first-book.epub
-    sql "insert into Shelf values('2026-01-01T00:00:00Z','user-business','business','2026-01-01T00:00:00Z','business','UserTag','false','true','true')"
-    sql "insert into ShelfContent values('business','file:///mnt/onboard/tesseract/keep-me.epub','2026-01-01T00:00:00Z','false','true')"
-    sql "insert into Shelf values('2026-01-01T00:00:00Z','user-fiction-old','Fiction','2026-01-01T00:00:00Z','Fiction','UserTag','true','true','true')"
-    collections "Business${TAB}first-book.epub" "Fiction${TAB}second-book.epub"
+    collections "$(ch 1 add Business first-book.epub)" "$(ch 2 add Business second-book.epub)"
     run_sync
-    check "result collections_refused" [ "$(status result)" = collections_refused ]
-    check "collision logged" grep -q 'collection name refused: Business' "$R"/mnt/onboard/.adds/tesseract/logs/*.log
-    check "user shelf untouched" [ "$(sql "select Id || ' ' || Name || ' ' || LastModified || ' ' || _IsDeleted from Shelf where Id='user-business'")" = "user-business business 2026-01-01T00:00:00Z false" ]
-    check "user shelf books untouched" [ "$(live_books business)" = "file:///mnt/onboard/tesseract/keep-me.epub " ]
-    check "no Business shelf" [ "$(sql "select count(*) from Shelf where Name='Business'")" = 0 ]
-    check "no Business rows" [ "$(sql "select count(*) from ShelfContent where ShelfName='Business'")" = 0 ]
-    check "a deleted user shelf is no collision: Fiction written" [ "$(live_books Fiction)" = "file:///mnt/onboard/tesseract/second-book.epub " ]
-    check "Up next written" [ "$(live_books 'Up next')" = "file:///mnt/onboard/tesseract/first-book.epub " ]
-    check "shelf list has Fiction only" [ "$(cut -f1 "$R/$SHELVES_FILE")" = Fiction ]
-}
-
-test_collections_removed() {
-    book id:aaa1 first-book.epub 100
-    book id:bbb2 second-book.epub 100
-    manifest; upnext first-book.epub
-    collections "Business${TAB}first-book.epub" "Fiction${TAB}second-book.epub"
-    run_sync
-    rm "$D/files/sync/collections.txt"
+    sql "update ShelfContent set _IsDeleted='true' where ShelfName='Business' and ContentId='file:///mnt/onboard/tesseract/first-book.epub'"
+    sql "insert into ShelfContent values('Business','file:///mnt/onboard/tesseract/third-book.epub','2026-01-01T00:00:00Z','false','false')"
+    sql "insert into Shelf values('2026-01-01T00:00:00Z','device-travel','Travel','2026-01-01T00:00:00Z','Travel','UserTag','false','true','false')"
+    sql "insert into ShelfContent values('Travel','file:///mnt/onboard/tesseract/first-book.epub','2026-01-01T00:00:00Z','false','false')"
+    up=$(modified 'Up next'); biz=$(modified Business)
     sleep 1; run_sync
-    check "missing file: nothing deleted" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
-    collections "Fiction${TAB}second-book.epub" "Bad/Name${TAB}first-book.epub"
-    sleep 1; run_sync
-    check "refused file: nothing deleted" [ "$(sql "select _IsDeleted from Shelf where Name='Business'")" = false ]
-    check "refused file: shelf list kept" [ "$(cut -f1 "$R/$SHELVES_FILE" | sort | tr '\n' ' ')" = "Business Fiction " ]
-    collections "Fiction${TAB}second-book.epub"
     sleep 1; run_sync
     check "result ok" [ "$(status result)" = ok ]
-    check "removed category: shelf marked deleted" [ "$(sql "select _IsDeleted from Shelf where Id='$(shelf_uuid Business)'")" = true ]
-    check "removed category: no live rows" [ -z "$(live_books Business)" ]
-    check "removed category: rows marked deleted" [ "$(sql "select count(*) from ShelfContent where ShelfName='Business' and _IsDeleted='true'")" = 1 ]
-    check "Fiction kept" [ "$(live_books Fiction)" = "file:///mnt/onboard/tesseract/second-book.epub " ]
-    check "shelf list has Fiction only" [ "$(cut -f1 "$R/$SHELVES_FILE")" = Fiction ]
-    check "user shelf untouched" [ "$(live_books Other)" = "file:///mnt/onboard/tesseract/keep-me.epub " ]
-}
-
-test_collections_removed_name_shared() {
-    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
-    collections "Business${TAB}first-book.epub"
-    run_sync
-    sql "insert into Shelf values('2026-01-01T00:00:00Z','user-business','Business','2026-01-01T00:00:00Z','Business','UserTag','false','true','true')"
-    collections
-    sleep 1; run_sync
-    check "header-only file accepted" [ "$(status result)" = ok ]
-    check "owned shelf marked deleted" [ "$(sql "select _IsDeleted from Shelf where Id='$(shelf_uuid Business)'")" = true ]
-    check "rows that a live user shelf of the same name shows stay live" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
-    check "user shelf untouched" [ "$(sql "select _IsDeleted || LastModified from Shelf where Id='user-business'")" = "false2026-01-01T00:00:00Z" ]
-    check "shelf list empty" [ ! -s "$R/$SHELVES_FILE" ]
-}
-
-test_collections_renamed_case() {
-    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
-    collections "Business${TAB}first-book.epub"
-    run_sync
-    collections "BUSINESS${TAB}first-book.epub"
-    sleep 1; run_sync
-    check "an owned shelf with the old case is no collision" [ "$(status result)" = ok ]
-    check "new shelf written" [ "$(live_books BUSINESS)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
-    check "old shelf marked deleted" [ "$(sql "select _IsDeleted from Shelf where Name='Business'")" = true ]
-    check "shelf list has the new name" [ "$(cut -f1 "$R/$SHELVES_FILE")" = BUSINESS ]
-}
-
-test_collections_list_nonprintable() {
-    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
-    collections "Business${TAB}first-book.epub"
-    run_sync
-    put_byte "$R/$SHELVES_FILE" "$(shelf_uuid Business)" 'b"\x00"'
-    collections
-    cp "$R/$SHELVES_FILE" "$T/list.refused"
-    sleep 1; run_sync
-    check "list with NUL: logged" grep -q 'shelf list refused' "$R"/mnt/onboard/.adds/tesseract/logs/*.log
-    check "list with NUL: nothing deleted" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
-    check "list with NUL: list not overwritten" cmp -s "$R/$SHELVES_FILE" "$T/list.refused"
+    check "device edit kept" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/second-book.epub file:///mnt/onboard/tesseract/third-book.epub " ]
+    check "Business not written" [ "$(modified Business)" = "$biz" ]
+    check "Up next not written" [ "$(modified 'Up next')" = "$up" ]
+    check "device shelf untouched" [ "$(live_books Travel)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+    check "device shelf row untouched" [ "$(modified Travel)" = 2026-01-01T00:00:00Z ]
 }
 
 test_collections_stop_after_commit() {
     book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
-    collections "Business${TAB}first-book.epub"
+    collections "$(ch 1 add Business first-book.epub)" "$(ch 2 add Business not-here.epub)"
     rm "$R/usr/local/tesseract/sqlite3"
     {
         echo '#!/bin/sh'
@@ -804,31 +875,44 @@ test_collections_stop_after_commit() {
     chmod 755 "$R/usr/local/tesseract/sqlite3"
     run_sync
     check "stopped after the commit: shelf written" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
-    check "stopped after the commit: shelf on the list" grep -q "^Business$TAB" "$R/$SHELVES_FILE"
-}
-
-test_collections_list_line_refused() {
-    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
-    collections "Fiction${TAB}first-book.epub"
-    printf 'Other\tother-shelf\nOther\t%s\n' "$(shelf_uuid Business)" > "$R/$SHELVES_FILE"
-    run_sync
-    check "result ok" [ "$(status result)" = ok ]
-    check "a list line with an id that is not derived from its name: user shelf untouched" [ "$(sql "select _IsDeleted from Shelf where Id='other-shelf'")" = false ]
-    check "user shelf books untouched" [ "$(live_books Other)" = "file:///mnt/onboard/tesseract/keep-me.epub " ]
-    check "refused lines dropped from the list" [ "$(cut -f1 "$R/$SHELVES_FILE")" = Fiction ]
+    check "stopped after the commit: result usb_stopped" [ "$(status result)" = usb_stopped ]
+    check "stopped after the commit: last id not saved" [ ! -e "$R/$LAST_FILE" ]
+    check "stopped after the commit: skips not saved" [ ! -e "$R/$SKIP_FILE" ]
+    rm "$R/usr/local/tesseract/sqlite3"
+    ln -s "$(command -v sqlite3)" "$R/usr/local/tesseract/sqlite3"
+    sleep 1; run_sync
+    check "next run: result ok" [ "$(status result)" = ok ]
+    check "next run: same ids again, no duplicate row" [ "$(sql "select count(*) from ShelfContent where ShelfName='Business'")" = 1 ]
+    check "next run: one shelf" [ "$(sql "select count(*) from Shelf where Name='Business'")" = 1 ]
+    check "next run: last id saved" [ "$(cat "$R/$LAST_FILE")" = 2 ]
+    check "next run: skip saved" [ "$(cat "$R/$SKIP_FILE")" = 2 ]
 }
 
 test_collections_write_failed() {
     book id:aaa1 first-book.epub 100
     book id:bbb2 second-book.epub 100
     manifest; upnext first-book.epub
-    collections "Business${TAB}first-book.epub" "Fiction${TAB}second-book.epub"
+    collections "$(ch 1 add Business first-book.epub)" "$(ch 2 add Fiction second-book.epub)"
     sql "create trigger stop_fiction before insert on ShelfContent when new.ShelfName = 'Fiction' begin select raise(abort, 'stop'); end;"
     run_sync
     check "result collection_failed" [ "$(status result)" = collection_failed ]
     check "one transaction: no Business shelf" [ "$(sql "select count(*) from Shelf where Name='Business'")" = 0 ]
     check "one transaction: no Up next shelf" [ "$(sql "select count(*) from Shelf where Name='Up next'")" = 0 ]
-    check "failed write: the list keeps the names for the next run" [ "$(cut -f1 "$R/$SHELVES_FILE" | sort | tr '\n' ' ')" = "Business Fiction " ]
+    check "failed write: last id not saved" [ ! -e "$R/$LAST_FILE" ]
+    check "failed write: status collections_last 0" [ "$(status collections_last)" = 0 ]
+}
+
+test_collections_skipped_cap() {
+    book id:aaa1 first-book.epub 100; manifest; upnext
+    seq 1 45 > "$R/$SKIP_FILE"
+    echo 45 > "$R/$LAST_FILE"
+    set --
+    for i in $(seq 46 55); do set -- "$@" "$(ch "$i" add Business gone.epub)"; done
+    collections "$@"
+    run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "50 most recent skips, ascending" [ "$(cat "$R/$SKIP_FILE")" = "$(seq 6 55)" ]
+    check "status lists the same" [ "$(status collections_skipped)" = "$(seq 6 55 | tr '\n' ',' | sed 's/,$//')" ]
 }
 
 put_byte() { # put_byte <file> <text> <python bytes literal to add after the text>

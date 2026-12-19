@@ -9,7 +9,8 @@ BOOKS=$ONBOARD/tesseract
 HOME_DIR=$ONBOARD/.adds/tesseract
 CONFIG=$HOME_DIR/config
 STATE=$HOME_DIR/state
-SHELVES=$HOME_DIR/shelves
+COLL_LAST_FILE=$HOME_DIR/collections.last
+COLL_SKIP_FILE=$HOME_DIR/collections.skipped
 DBHASH=$HOME_DIR/db_hash
 DROPS=$HOME_DIR/drops
 DLTMP=$HOME_DIR/tmp
@@ -43,7 +44,7 @@ TIME_RE='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z'
 COUNT_RE='(0|[1-9][0-9]{0,5})'
 SIZE_RE='(0|[1-9][0-9]{0,9})'
 COLL_RE='[A-Za-z][A-Za-z &-]{0,40}'
-UUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+CID_RE='[1-9][0-9]{0,11}'
 
 RESULT=ok
 DOWNLOADED=0
@@ -54,7 +55,8 @@ COPY_OK=0
 MANIFEST_OK=0
 UPNEXT_OK=0
 COLLECTIONS_OK=0
-SHELVES_REFUSED=0
+COLL_LAST=0
+COLL_NEW_LAST=
 DROP_ALLOWED=0
 MANIFEST_TIME=
 CHANGED=0
@@ -299,7 +301,7 @@ check_collections() { # needs a checked manifest; lines go to $WORK/collections.
         return
     fi
     header=$(head -n 1 "$f")
-    if ! matches "$header" "tesseract-collections 1 $COUNT_RE $TIME_RE"; then
+    if ! matches "$header" "tesseract-collections 2 $COUNT_RE $TIME_RE"; then
         fail collections_refused "collections header"
         return
     fi
@@ -307,20 +309,13 @@ check_collections() { # needs a checked manifest; lines go to $WORK/collections.
     sed 1d "$f" > "$WORK/collections.body"
     body=$WORK/collections.body
     if [ "$(grep -c '' "$body")" != "$3" ] \
-        || [ "$(grep -Evxc "$COLL_RE$TAB$NAME_RE" "$body")" != 0 ] \
-        || [ -n "$(sort "$body" | uniq -d)" ]; then
+        || [ "$(grep -Evxc "$CID_RE$TAB(add$TAB$COLL_RE$TAB$NAME_RE|remove$TAB$COLL_RE$TAB$NAME_RE|rename$TAB$COLL_RE$TAB$COLL_RE|delete$TAB$COLL_RE$TAB-)" "$body")" != 0 ] \
+        || ! awk -F"$TAB" 'NR > 1 && $1 + 0 <= p { bad = 1 } { p = $1 + 0 } END { exit bad }' "$body"; then
         fail collections_refused "collections lines"
         return
     fi
-    # "Up next" is reserved, and two names that differ only in case would share one Nickel collection
-    if cut -f1 "$body" | grep -iqxF "$SHELF_NAME" \
-        || [ -n "$(cut -f1 "$body" | sort -u | tr 'A-Z' 'a-z' | sort | uniq -d)" ]; then
-        fail collections_refused "collections names"
-        return
-    fi
-    missing=$(awk -F"$TAB" 'NR == FNR { if (FNR > 1) m[$4] = 1; next } !($2 in m) { n++ } END { print n + 0 }' "$WORK/manifest.txt" "$body")
-    if [ "$missing" != 0 ]; then
-        fail collections_refused "collections name not in the manifest"
+    if awk -F"$TAB" '{ print $3 } $2 == "rename" { print $4 }' "$body" | grep -iqxF "$SHELF_NAME"; then
+        fail collections_refused "collections name Up next"
         return
     fi
     COLLECTIONS_OK=1
@@ -365,31 +360,30 @@ shelf_id() { # UUID-shaped id derived from the shelf name
         | sed 's/^\(.\{8\}\)\(.\{4\}\)\(.\{4\}\)\(.\{4\}\)/\1-\2-\3-\4-/'
 }
 
-load_shelves() { # keeps only lines whose id derives from their name: the list is on FAT and can be edited
-    : > "$WORK/shelves"
-    SHELVES_REFUSED=0
-    [ -f "$SHELVES" ] || return
-    if ! printable "$SHELVES"; then
-        SHELVES_REFUSED=1
-        log "shelf list refused: a byte outside printable ASCII"
-        return
+load_collection_ids() { # the files are on FAT and can be edited: a bad last id counts as 0, bad skip lines are dropped
+    COLL_LAST=0
+    if [ -f "$COLL_LAST_FILE" ] && printable "$COLL_LAST_FILE"; then
+        v=$(head -n 1 "$COLL_LAST_FILE")
+        matches "$v" "$CID_RE" && COLL_LAST=$v
     fi
-    grep -Ex "$COLL_RE$TAB$UUID_RE" "$SHELVES" > "$WORK/shelves.raw"
-    while IFS="$TAB" read -r name id; do
-        if matches "$name" "$COLL_RE" && [ "$id" = "$(shelf_id "$name")" ] \
-            && ! printf '%s\n' "$name" | grep -iqxF "$SHELF_NAME"; then
-            printf '%s\t%s\n' "$name" "$id" >> "$WORK/shelves"
-        fi
-    done < "$WORK/shelves.raw"
+    : > "$WORK/collections.skipped"
+    if [ -f "$COLL_SKIP_FILE" ] && printable "$COLL_SKIP_FILE"; then
+        grep -Ex "$CID_RE" "$COLL_SKIP_FILE" | sort -nu | tail -n 50 > "$WORK/collections.skipped"
+    fi
 }
 
-save_shelves() { # save_shelves [file]: the list to save, default shelves.new
-    [ "$SHELVES_REFUSED" = 1 ] && return
-    list=${1:-$WORK/shelves.new}
-    [ -f "$SHELVES" ] && cmp -s "$list" "$SHELVES" && return
+save_collection_ids() { # save_collection_ids <file of new skipped ids>: skips first, so a stop between the two loses no skip
+    if [ -s "$1" ]; then
+        cat "$WORK/collections.skipped" "$1" | sort -nu | tail -n 50 > "$WORK/collections.skipped.new"
+        guard
+        cp "$WORK/collections.skipped.new" "$HOME_DIR/collections.skipped.tmp" \
+            && mv -f "$HOME_DIR/collections.skipped.tmp" "$COLL_SKIP_FILE"
+        mv -f "$WORK/collections.skipped.new" "$WORK/collections.skipped"
+    fi
     guard
-    cp "$list" "$HOME_DIR/shelves.tmp" && mv -f "$HOME_DIR/shelves.tmp" "$SHELVES"
+    echo "$COLL_NEW_LAST" > "$HOME_DIR/collections.last.tmp" && mv -f "$HOME_DIR/collections.last.tmp" "$COLL_LAST_FILE"
     flush
+    COLL_LAST=$COLL_NEW_LAST
 }
 
 # --- steps ---------------------------------------------------------------------
@@ -548,88 +542,112 @@ insert into ShelfContent(ShelfName, ContentId, DateModified, _IsDeleted, _IsSync
     } >> "$WORK/shelves.sql"
 }
 
-shelf_drop_plan() { # shelf_drop_plan <name> <id>: adds SQL that marks an owned shelf deleted, when it is live
-    sn=$(sqlq "$1")
-    si=$(sqlq "$2")
-    # rows of the name stay when another live shelf has that exact name
-    other="not exists (select 1 from Shelf where Name = '$sn' and Id <> '$si' and _IsDeleted = 'false')"
-    if ! live=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" \
-        "select (select count(*) from Shelf where Id = '$si' and _IsDeleted = 'false') + (select count(*) from ShelfContent where ShelfName = '$sn' and _IsDeleted = 'false' and $other);" \
-        </dev/null 2>>"$LOG"); then
-        fail collection_failed "collection read"
-        return 1
-    fi
-    [ "$live" = 0 ] && return 0
-    echo "update Shelf set _IsDeleted = 'true', LastModified = '$t' where Id = '$si';
-update ShelfContent set _IsDeleted = 'true', DateModified = '$t' where ShelfName = '$sn' and _IsDeleted = 'false' and $other;" \
-        >> "$WORK/shelves.sql"
+collections_plan() { # SQL of each change above the last id goes to $WORK/collections.sql; sets COLL_NEW_LAST
+    : > "$WORK/collections.sql"
+    awk -F"$TAB" -v last="$COLL_LAST" '$1 + 0 > last + 0' "$WORK/collections.body" > "$WORK/collections.todo"
+    [ -s "$WORK/collections.todo" ] || return 0
+    while IFS="$TAB" read -r id op name arg; do
+        case $op in add|remove) re=$NAME_RE ;; rename) re=$COLL_RE ;; delete) re=- ;; *) re= ;; esac
+        if ! matches "$id" "$CID_RE" || ! matches "$name" "$COLL_RE" || [ -z "$re" ] || ! matches "$arg" "$re" \
+            || printf '%s\n%s\n' "$name" "$arg" | grep -iqxF "$SHELF_NAME"; then
+            fail collections_refused "collections line after read"
+            : > "$WORK/collections.sql"
+            return 0
+        fi
+        qi=$(sqlq "$id")
+        sn=$(sqlq "$name")
+        qa=$(sqlq "$arg")
+        # the live user shelf of the name in any case, as Nickel shows it; the exact name first
+        sid="(select Id from Shelf where lower(Name) = lower('$sn') and _IsDeleted = 'false' and Type = 'UserTag' order by Name = '$sn' desc, Id limit 1)"
+        sname="(select Name from Shelf where Id = $sid)"
+        go="not exists (select 1 from temp.skip where id = '$qi')"
+        case $op in
+            add)
+                if ! awk -F"$TAB" -v n="$arg" '$3 == n { f = 1 } END { exit !f }' "$WORK/state" || [ ! -f "$BOOKS/$arg" ]; then
+                    log "collections change $id skipped: book not on the Kobo"
+                    echo "insert or ignore into temp.skip values('$qi');"
+                    continue
+                fi
+                cid=$(sqlq "file://$DEVICE_BOOKS/$arg")
+                echo "insert or ignore into temp.skip select '$qi'
+  where exists (select 1 from Shelf where lower(Name) = lower('$sn') and _IsDeleted = 'false' and Type <> 'UserTag');"
+                # a renamed shelf can hold the derived id: then derive it from the name and the change id
+                for si in "$(shelf_id "$name")" "$(shelf_id "$name $id")"; do
+                    si=$(sqlq "$si")
+                    echo "update Shelf set Name = '$sn', InternalName = '$sn', LastModified = '$t', _IsDeleted = 'false', _IsVisible = 'true'
+  where Id = '$si' and _IsDeleted <> 'false' and $sid is null and $go;
+insert into Shelf(CreationDate, Id, InternalName, LastModified, Name, Type, _IsDeleted, _IsVisible, _IsSynced)
+  select '$t', '$si', '$sn', '$t', '$sn', 'UserTag', 'false', 'true', 'false'
+  where not exists (select 1 from Shelf where Id = '$si') and $sid is null and $go;"
+                done
+                echo "insert or ignore into temp.skip select '$qi' where $sid is null;
+update ShelfContent set _IsDeleted = 'false', DateModified = '$t'
+  where ShelfName = $sname and ContentId = '$cid' and _IsDeleted <> 'false' and $go;
+insert into ShelfContent(ShelfName, ContentId, DateModified, _IsDeleted, _IsSynced)
+  select $sname, '$cid', '$t', 'false', 'false'
+  where $sid is not null and not exists (select 1 from ShelfContent where ShelfName = $sname and ContentId = '$cid') and $go;" ;;
+            remove)
+                cid=$(sqlq "file://$DEVICE_BOOKS/$arg")
+                echo "update ShelfContent set _IsDeleted = 'true', DateModified = '$t'
+  where ShelfName = $sname and ContentId = '$cid' and _IsDeleted = 'false';" ;;
+            rename)
+                # rows of a deleted shelf of the new name can hold a ContentId: reuse them, the key is (ShelfName, ContentId)
+                moved="ShelfName = $sname and ShelfName <> '$qa'"
+                echo "insert or ignore into temp.skip select '$qi' where $sid is not null
+  and exists (select 1 from Shelf where lower(Name) = lower('$qa') and lower(Name) <> lower('$sn') and _IsDeleted = 'false');
+update ShelfContent set _IsDeleted = 'false', DateModified = '$t' where ShelfName = '$qa' and _IsDeleted <> 'false'
+  and ContentId in (select ContentId from ShelfContent where $moved and _IsDeleted = 'false') and $go;
+update ShelfContent set _IsDeleted = 'true', DateModified = '$t' where $moved and _IsDeleted = 'false'
+  and ContentId in (select ContentId from ShelfContent where ShelfName = '$qa') and $go;
+update ShelfContent set ShelfName = '$qa', DateModified = '$t' where $moved
+  and ContentId not in (select ContentId from ShelfContent where ShelfName = '$qa') and $go;
+update Shelf set Name = '$qa', InternalName = '$qa', LastModified = '$t' where Id = $sid and Name <> '$qa' and $go;" ;;
+            delete)
+                # rows stay when another live shelf has the exact name
+                echo "update ShelfContent set _IsDeleted = 'true', DateModified = '$t' where ShelfName = $sname and _IsDeleted = 'false'
+  and not exists (select 1 from Shelf where Name = $sname and Id <> $sid and _IsDeleted = 'false');
+update Shelf set _IsDeleted = 'true', LastModified = '$t' where Id = $sid;" ;;
+        esac
+    done < "$WORK/collections.todo" > "$WORK/collections.sql"
+    COLL_NEW_LAST=$(tail -n 1 "$WORK/collections.todo" | cut -f1)
 }
 
-name_taken() { # name_taken <name> <id>: true when a live shelf that this script does not own has the name, in any case
-    sn=$(sqlq "$1")
-    si=$(sqlq "$2")
-    owned=$(cut -f2 "$WORK/shelves" | sed "s/'/''/g; s/.*/'&'/" | tr '\n' ',' | sed 's/,$//')
-    taken=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" \
-        "select count(*) from Shelf where lower(Name) = lower('$sn') and _IsDeleted = 'false' and Id <> '$si' and Id not in ($owned);" \
-        </dev/null 2>>"$LOG") || return 2
-    [ "$taken" != 0 ]
-}
-
-write_shelves() { # Up next and the category shelves, in one transaction, only when a shelf differs
+write_shelves() { # Up next and the collection changes, in one transaction, only when there is something to write
     t=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     : > "$WORK/shelves.sql"
     if [ "$UPNEXT_OK" = 1 ]; then
         shelf_plan "$SHELF_NAME" "$SHELF_ID" "$WORK/upnext.body" || return
     fi
     if [ "$COLLECTIONS_OK" = 1 ]; then
-        load_shelves
-        : > "$WORK/shelves.new"
-        cut -f1 "$WORK/collections.body" | LC_ALL=C sort -u > "$WORK/collection.names"
-        while IFS= read -r name; do
-            if ! matches "$name" "$COLL_RE"; then
-                fail collections_refused "collection name after read"
-                continue
-            fi
-            id=$(shelf_id "$name")
-            name_taken "$name" "$id"
-            case $? in
-                0)
-                    fail collections_refused "collection name refused: $name"
-                    grep -qxF "$name$TAB$id" "$WORK/shelves" && printf '%s\t%s\n' "$name" "$id" >> "$WORK/shelves.new"
-                    continue ;;
-                2)
-                    fail collection_failed "collection read"
-                    return ;;
-            esac
-            awk -F"$TAB" -v c="$name" '$1 == c { print $2 }' "$WORK/collections.body" > "$WORK/collection.books"
-            shelf_plan "$name" "$id" "$WORK/collection.books" || return
-            printf '%s\t%s\n' "$name" "$id" >> "$WORK/shelves.new"
-        done < "$WORK/collection.names"
-        while IFS="$TAB" read -r name id; do
-            grep -qxF "$name" "$WORK/collection.names" && continue
-            shelf_drop_plan "$name" "$id" || return
-        done < "$WORK/shelves"
+        collections_plan
+        cat "$WORK/collections.sql" >> "$WORK/shelves.sql"
     fi
     if [ ! -s "$WORK/shelves.sql" ]; then
         log "collection unchanged"
-        [ "$COLLECTIONS_OK" = 1 ] && save_shelves
         return
     fi
-    { echo ".timeout 5000"; echo "begin immediate;"; cat "$WORK/shelves.sql"; echo "commit;"; } > "$WORK/shelves.run"
-    if [ "$COLLECTIONS_OK" = 1 ]; then
-        cat "$WORK/shelves" "$WORK/shelves.new" | LC_ALL=C sort -u > "$WORK/shelves.union"
-        save_shelves "$WORK/shelves.union"
-    fi
+    {
+        echo ".timeout 5000"
+        echo "begin immediate;"
+        echo "create temp table skip(id integer primary key);"
+        cat "$WORK/shelves.sql"
+        echo "commit;"
+        echo "select 'skip ' || id from temp.skip order by id;"
+        echo "select 'changes ' || (total_changes() - (select count(*) from temp.skip));"
+    } > "$WORK/shelves.run"
     guard
     # the SQL goes on stdin: a run with many rows is longer than one argv string may be
-    if ! "$SQLITE" -safe -bail "$DB" < "$WORK/shelves.run" >>"$LOG" 2>&1; then
+    if ! "$SQLITE" -safe -bail "$DB" < "$WORK/shelves.run" > "$WORK/shelves.out" 2>>"$LOG"; then
         flush
         fail collection_failed "collection write"
         return
     fi
     flush
-    CHANGED=1
-    [ "$COLLECTIONS_OK" = 1 ] && save_shelves
+    grep -q '^changes [1-9]' "$WORK/shelves.out" && CHANGED=1
+    if [ -n "$COLL_NEW_LAST" ]; then
+        sed -n 's/^skip //p' "$WORK/shelves.out" > "$WORK/skipped.ids"
+        save_collection_ids "$WORK/skipped.ids"
+    fi
     check=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" "pragma integrity_check;" </dev/null 2>>"$LOG")
     if [ "$check" != ok ]; then
         fail collection_failed "integrity check after the collection write"
@@ -648,13 +666,18 @@ rescan() {
 
 upload_status() {
     {
-        echo "tesseract-status 1"
+        echo "tesseract-status 2"
         echo "time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         echo "result=$RESULT"
         echo "downloaded=$DOWNLOADED"
         echo "deleted=$DELETED"
         echo "kept_started=$KEPT"
         echo "db_sha256=$DB_SHA"
+        echo "collections_last=$COLL_LAST"
+        skipped=$(tr '\n' ',' < "$WORK/collections.skipped" 2>/dev/null | sed 's/,$//')
+        echo "collections_skipped=${skipped:--}"
+        echo "writes_last=0"
+        echo "writes_skipped=-"
     } > "$WORK/status.txt"
     dbx_upload /sync/status.txt "$WORK/status.txt" overwrite || log "status upload failed"
 }
@@ -690,6 +713,7 @@ if ! onboard_rw; then
 fi
 start_watcher
 mkdir "$WORK" || exit 1
+load_collection_ids
 
 # 3. network
 i=0
