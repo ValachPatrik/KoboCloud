@@ -672,7 +672,7 @@ collections_refused_case() { # <description>: the collections file in place must
 }
 
 test_collections_refused() {
-    for c in nonprintable version count name upnext localname notinmanifest dupline dupcase cr; do
+    for c in nonprintable version count name upnext localname notinmanifest dupline dupcase cr notab long digit; do
         setup "collections_refused_$c"
         book id:aaa1 first-book.epub 100
         book id:bbb2 second-book.epub 100
@@ -691,6 +691,9 @@ test_collections_refused() {
             dupline) collections "Business${TAB}first-book.epub" "Business${TAB}first-book.epub" ;;
             dupcase) collections "Business${TAB}first-book.epub" "business${TAB}second-book.epub" ;;
             cr) edit "2s/\$/$(printf '\r')/" ;;
+            notab) edit "2s/$TAB/ /" ;;
+            long) edit '2s/^Business/Abcdefghijklmnopqrstuvwxyz abcdefghijklmnop/' ;;
+            digit) edit '2s/^Business/9 Business/' ;;
         esac
         collections_refused_case "$c"
     done
@@ -738,6 +741,43 @@ test_collections_removed() {
     check "Fiction kept" [ "$(live_books Fiction)" = "file:///mnt/onboard/tesseract/second-book.epub " ]
     check "shelf list has Fiction only" [ "$(cut -f1 "$R/$SHELVES_FILE")" = Fiction ]
     check "user shelf untouched" [ "$(live_books Other)" = "file:///mnt/onboard/tesseract/keep-me.epub " ]
+}
+
+test_collections_removed_name_shared() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    collections "Business${TAB}first-book.epub"
+    run_sync
+    sql "insert into Shelf values('2026-01-01T00:00:00Z','user-business','Business','2026-01-01T00:00:00Z','Business','UserTag','false','true','true')"
+    collections
+    sleep 1; run_sync
+    check "header-only file accepted" [ "$(status result)" = ok ]
+    check "owned shelf marked deleted" [ "$(sql "select _IsDeleted from Shelf where Id='$(shelf_uuid Business)'")" = true ]
+    check "rows that a live user shelf of the same name shows stay live" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+    check "user shelf untouched" [ "$(sql "select _IsDeleted || LastModified from Shelf where Id='user-business'")" = "false2026-01-01T00:00:00Z" ]
+    check "shelf list empty" [ ! -s "$R/$SHELVES_FILE" ]
+}
+
+test_collections_renamed_case() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    collections "Business${TAB}first-book.epub"
+    run_sync
+    collections "BUSINESS${TAB}first-book.epub"
+    sleep 1; run_sync
+    check "an owned shelf with the old case is no collision" [ "$(status result)" = ok ]
+    check "new shelf written" [ "$(live_books BUSINESS)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+    check "old shelf marked deleted" [ "$(sql "select _IsDeleted from Shelf where Name='Business'")" = true ]
+    check "shelf list has the new name" [ "$(cut -f1 "$R/$SHELVES_FILE")" = BUSINESS ]
+}
+
+test_collections_list_nonprintable() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    collections "Business${TAB}first-book.epub"
+    run_sync
+    put_byte "$R/$SHELVES_FILE" "$(shelf_uuid Business)" 'b"\x00"'
+    collections
+    sleep 1; run_sync
+    check "list with NUL: logged" grep -q 'shelf list refused' "$R"/mnt/onboard/.adds/tesseract/logs/*.log
+    check "list with NUL: nothing deleted" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
 }
 
 test_collections_list_line_refused() {
