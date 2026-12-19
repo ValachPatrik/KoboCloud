@@ -9,6 +9,7 @@ BOOKS=$ONBOARD/tesseract
 HOME_DIR=$ONBOARD/.adds/tesseract
 CONFIG=$HOME_DIR/config
 STATE=$HOME_DIR/state
+SHELVES=$HOME_DIR/shelves
 DBHASH=$HOME_DIR/db_hash
 DROPS=$HOME_DIR/drops
 DLTMP=$HOME_DIR/tmp
@@ -41,6 +42,8 @@ HASH_RE='[0-9a-f]{64}'
 TIME_RE='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z'
 COUNT_RE='(0|[1-9][0-9]{0,5})'
 SIZE_RE='(0|[1-9][0-9]{0,9})'
+COLL_RE='[A-Za-z][A-Za-z &-]{0,40}'
+UUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 
 RESULT=ok
 DOWNLOADED=0
@@ -50,6 +53,7 @@ DB_SHA=
 COPY_OK=0
 MANIFEST_OK=0
 UPNEXT_OK=0
+COLLECTIONS_OK=0
 DROP_ALLOWED=0
 MANIFEST_TIME=
 CHANGED=0
@@ -287,6 +291,40 @@ check_upnext() { # needs a checked manifest; names go to $WORK/upnext.body
     UPNEXT_OK=1
 }
 
+check_collections() { # needs a checked manifest; lines go to $WORK/collections.body
+    f=$WORK/collections.txt
+    if ! printable "$f"; then
+        fail collections_refused "collections has a byte outside printable ASCII"
+        return
+    fi
+    header=$(head -n 1 "$f")
+    if ! matches "$header" "tesseract-collections 1 $COUNT_RE $TIME_RE"; then
+        fail collections_refused "collections header"
+        return
+    fi
+    set -- $header
+    sed 1d "$f" > "$WORK/collections.body"
+    body=$WORK/collections.body
+    if [ "$(grep -c '' "$body")" != "$3" ] \
+        || [ "$(grep -Evxc "$COLL_RE$TAB$NAME_RE" "$body")" != 0 ] \
+        || [ -n "$(sort "$body" | uniq -d)" ]; then
+        fail collections_refused "collections lines"
+        return
+    fi
+    # "Up next" is reserved, and two names that differ only in case would share one Nickel collection
+    if cut -f1 "$body" | grep -iqxF "$SHELF_NAME" \
+        || [ -n "$(cut -f1 "$body" | sort -u | tr 'A-Z' 'a-z' | sort | uniq -d)" ]; then
+        fail collections_refused "collections names"
+        return
+    fi
+    missing=$(awk -F"$TAB" 'NR == FNR { if (FNR > 1) m[$4] = 1; next } !($2 in m) { n++ } END { print n + 0 }' "$WORK/manifest.txt" "$body")
+    if [ "$missing" != 0 ]; then
+        fail collections_refused "collections name not in the manifest"
+        return
+    fi
+    COLLECTIONS_OK=1
+}
+
 # --- state ---------------------------------------------------------------------
 
 load_state() { # keeps only valid lines: the state file is on FAT and can be edited
@@ -318,6 +356,34 @@ save_state() {
     [ -f "$STATE" ] && cmp -s "$WORK/state" "$STATE" && return
     guard
     cp "$WORK/state" "$HOME_DIR/state.tmp" && mv -f "$HOME_DIR/state.tmp" "$STATE"
+    flush
+}
+
+shelf_id() { # UUID-shaped id derived from the shelf name
+    printf 'tesseract-shelf %s' "$1" | sha256sum | cut -c1-32 \
+        | sed 's/^\(.\{8\}\)\(.\{4\}\)\(.\{4\}\)\(.\{4\}\)/\1-\2-\3-\4-/'
+}
+
+load_shelves() { # keeps only lines whose id derives from their name: the list is on FAT and can be edited
+    : > "$WORK/shelves"
+    [ -f "$SHELVES" ] || return
+    if ! printable "$SHELVES"; then
+        log "shelf list refused: a byte outside printable ASCII"
+        return
+    fi
+    grep -Ex "$COLL_RE$TAB$UUID_RE" "$SHELVES" > "$WORK/shelves.raw"
+    while IFS="$TAB" read -r name id; do
+        if matches "$name" "$COLL_RE" && [ "$id" = "$(shelf_id "$name")" ] \
+            && ! printf '%s\n' "$name" | grep -iqxF "$SHELF_NAME"; then
+            printf '%s\t%s\n' "$name" "$id" >> "$WORK/shelves"
+        fi
+    done < "$WORK/shelves.raw"
+}
+
+save_shelves() {
+    [ -f "$SHELVES" ] && cmp -s "$WORK/shelves.new" "$SHELVES" && return
+    guard
+    cp "$WORK/shelves.new" "$HOME_DIR/shelves.tmp" && mv -f "$HOME_DIR/shelves.tmp" "$SHELVES"
     flush
 }
 
@@ -441,52 +507,120 @@ delete_dropped() {
     save_state
 }
 
-write_collection() {
-    awk -F"$TAB" 'NR == FNR { s[$3] = 1; next } ($1 in s) { print }' "$WORK/state" "$WORK/upnext.body" \
-        | while read -r name; do
-            matches "$name" "$NAME_RE" && [ -f "$BOOKS/$name" ] && echo "file://$DEVICE_BOOKS/$name"
+shelf_plan() { # shelf_plan <name> <id> <file of local names>: adds SQL to $WORK/shelves.sql when the shelf differs
+    awk -F"$TAB" 'NR == FNR { s[$3] = 1; next } ($1 in s) { print }' "$WORK/state" "$3" \
+        | while read -r bk; do
+            matches "$bk" "$NAME_RE" && [ -f "$BOOKS/$bk" ] && echo "file://$DEVICE_BOOKS/$bk"
         done \
         | LC_ALL=C sort > "$WORK/want"
+    sn=$(sqlq "$1")
+    si=$(sqlq "$2")
     if ! "$SQLITE" -safe -readonly "$DB" ".timeout 5000" \
-        "select ContentId from ShelfContent where ShelfName = '$SHELF_NAME' and _IsDeleted = 'false';" \
+        "select ContentId from ShelfContent where ShelfName = '$sn' and _IsDeleted = 'false';" \
         </dev/null > "$WORK/have.raw" 2>>"$LOG" \
         || ! shelf=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" \
-        "select count(*) from Shelf where Id = '$SHELF_ID' and _IsDeleted = 'false';" </dev/null 2>>"$LOG"); then
+        "select count(*) from Shelf where Id = '$si' and _IsDeleted = 'false';" </dev/null 2>>"$LOG"); then
         fail collection_failed "collection read"
-        return
+        return 1
     fi
     LC_ALL=C sort "$WORK/have.raw" > "$WORK/have"
-    if [ "$shelf" = 1 ] && cmp -s "$WORK/want" "$WORK/have"; then
+    [ "$shelf" = 1 ] && cmp -s "$WORK/want" "$WORK/have" && return 0
+    list=$(sed "s/'/''/g; s/.*/'&'/" "$WORK/want" | tr '\n' ',' | sed 's/,$//')
+    {
+        echo "update Shelf set Name = '$sn', InternalName = '$sn', LastModified = '$t', _IsDeleted = 'false', _IsVisible = 'true' where Id = '$si';
+insert into Shelf(CreationDate, Id, InternalName, LastModified, Name, Type, _IsDeleted, _IsVisible, _IsSynced)
+  select '$t', '$si', '$sn', '$t', '$sn', 'UserTag', 'false', 'true', 'false'
+  where not exists (select 1 from Shelf where Id = '$si');
+update ShelfContent set _IsDeleted = 'true', DateModified = '$t'
+  where ShelfName = '$sn' and _IsDeleted = 'false' and ContentId not in ($list);"
+        while read -r cid; do
+            cid=$(sqlq "$cid")
+            echo "update ShelfContent set _IsDeleted = 'false', DateModified = '$t' where ShelfName = '$sn' and ContentId = '$cid';
+insert into ShelfContent(ShelfName, ContentId, DateModified, _IsDeleted, _IsSynced)
+  select '$sn', '$cid', '$t', 'false', 'false'
+  where not exists (select 1 from ShelfContent where ShelfName = '$sn' and ContentId = '$cid');"
+        done < "$WORK/want"
+    } >> "$WORK/shelves.sql"
+}
+
+shelf_drop_plan() { # shelf_drop_plan <name> <id>: adds SQL that marks an owned shelf deleted, when it is live
+    sn=$(sqlq "$1")
+    si=$(sqlq "$2")
+    # rows of the name stay when another live shelf has that exact name
+    other="not exists (select 1 from Shelf where Name = '$sn' and Id <> '$si' and _IsDeleted = 'false')"
+    if ! live=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" \
+        "select (select count(*) from Shelf where Id = '$si' and _IsDeleted = 'false') + (select count(*) from ShelfContent where ShelfName = '$sn' and _IsDeleted = 'false' and $other);" \
+        </dev/null 2>>"$LOG"); then
+        fail collection_failed "collection read"
+        return 1
+    fi
+    [ "$live" = 0 ] && return 0
+    echo "update Shelf set _IsDeleted = 'true', LastModified = '$t' where Id = '$si';
+update ShelfContent set _IsDeleted = 'true', DateModified = '$t' where ShelfName = '$sn' and _IsDeleted = 'false' and $other;" \
+        >> "$WORK/shelves.sql"
+}
+
+name_taken() { # name_taken <name> <id>: true when a live shelf that this script does not own has the name, in any case
+    sn=$(sqlq "$1")
+    si=$(sqlq "$2")
+    owned=$(cut -f2 "$WORK/shelves" | sed "s/'/''/g; s/.*/'&'/" | tr '\n' ',' | sed 's/,$//')
+    taken=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" \
+        "select count(*) from Shelf where lower(Name) = lower('$sn') and _IsDeleted = 'false' and Id <> '$si' and Id not in ($owned);" \
+        </dev/null 2>>"$LOG") || return 2
+    [ "$taken" != 0 ]
+}
+
+write_shelves() { # Up next and the category shelves, in one transaction, only when a shelf differs
+    t=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    : > "$WORK/shelves.sql"
+    if [ "$UPNEXT_OK" = 1 ]; then
+        shelf_plan "$SHELF_NAME" "$SHELF_ID" "$WORK/upnext.body" || return
+    fi
+    if [ "$COLLECTIONS_OK" = 1 ]; then
+        load_shelves
+        : > "$WORK/shelves.new"
+        cut -f1 "$WORK/collections.body" | LC_ALL=C sort -u > "$WORK/collection.names"
+        while IFS= read -r name; do
+            if ! matches "$name" "$COLL_RE"; then
+                fail collections_refused "collection name after read"
+                continue
+            fi
+            id=$(shelf_id "$name")
+            name_taken "$name" "$id"
+            case $? in
+                0)
+                    fail collections_refused "collection name refused: $name"
+                    grep -qxF "$name$TAB$id" "$WORK/shelves" && printf '%s\t%s\n' "$name" "$id" >> "$WORK/shelves.new"
+                    continue ;;
+                2)
+                    fail collection_failed "collection read"
+                    return ;;
+            esac
+            awk -F"$TAB" -v c="$name" '$1 == c { print $2 }' "$WORK/collections.body" > "$WORK/collection.books"
+            shelf_plan "$name" "$id" "$WORK/collection.books" || return
+            printf '%s\t%s\n' "$name" "$id" >> "$WORK/shelves.new"
+        done < "$WORK/collection.names"
+        while IFS="$TAB" read -r name id; do
+            grep -qxF "$name" "$WORK/collection.names" && continue
+            shelf_drop_plan "$name" "$id" || return
+        done < "$WORK/shelves"
+    fi
+    if [ ! -s "$WORK/shelves.sql" ]; then
         log "collection unchanged"
+        [ "$COLLECTIONS_OK" = 1 ] && save_shelves
         return
     fi
-    t=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    list=$(sed "s/'/''/g; s/.*/'&'/" "$WORK/want" | tr '\n' ',' | sed 's/,$//')
-    sql="begin immediate;
-update Shelf set Name = '$SHELF_NAME', InternalName = '$SHELF_NAME', LastModified = '$t', _IsDeleted = 'false', _IsVisible = 'true' where Id = '$SHELF_ID';
-insert into Shelf(CreationDate, Id, InternalName, LastModified, Name, Type, _IsDeleted, _IsVisible, _IsSynced)
-  select '$t', '$SHELF_ID', '$SHELF_NAME', '$t', '$SHELF_NAME', 'UserTag', 'false', 'true', 'false'
-  where not exists (select 1 from Shelf where Id = '$SHELF_ID');
-update ShelfContent set _IsDeleted = 'true', DateModified = '$t'
-  where ShelfName = '$SHELF_NAME' and _IsDeleted = 'false' and ContentId not in ($list);"
-    while read -r cid; do
-        cid=$(sqlq "$cid")
-        sql="$sql
-update ShelfContent set _IsDeleted = 'false', DateModified = '$t' where ShelfName = '$SHELF_NAME' and ContentId = '$cid';
-insert into ShelfContent(ShelfName, ContentId, DateModified, _IsDeleted, _IsSynced)
-  select '$SHELF_NAME', '$cid', '$t', 'false', 'false'
-  where not exists (select 1 from ShelfContent where ShelfName = '$SHELF_NAME' and ContentId = '$cid');"
-    done < "$WORK/want"
-    sql="$sql
-commit;"
+    { echo ".timeout 5000"; echo "begin immediate;"; cat "$WORK/shelves.sql"; echo "commit;"; } > "$WORK/shelves.run"
     guard
-    if ! "$SQLITE" -safe -bail "$DB" ".timeout 5000" "$sql" </dev/null >>"$LOG" 2>&1; then
+    # the SQL goes on stdin: a run with many rows is longer than one argv string may be
+    if ! "$SQLITE" -safe -bail "$DB" < "$WORK/shelves.run" >>"$LOG" 2>&1; then
         flush
         fail collection_failed "collection write"
         return
     fi
     flush
     CHANGED=1
+    [ "$COLLECTIONS_OK" = 1 ] && save_shelves
     check=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" "pragma integrity_check;" </dev/null 2>>"$LOG")
     if [ "$check" != ok ]; then
         fail collection_failed "integrity check after the collection write"
@@ -582,6 +716,12 @@ if [ "$MANIFEST_OK" = 1 ]; then
     else
         fail upnext_missing "up next download"
     fi
+    # the Pi writes this file only once it knows the categories: no file is no failure
+    if dbx_download /sync/collections.txt "$WORK/collections.txt"; then
+        check_collections
+    else
+        log "no collections file: category shelves skipped"
+    fi
 fi
 
 # 6. database copy
@@ -600,8 +740,10 @@ if [ "$MANIFEST_OK" = 1 ]; then
     else
         log "no delete: the database copy is not saved"
     fi
-    # 9. Up next
-    [ "$UPNEXT_OK" = 1 ] && write_collection
+    # 9. Up next and the category shelves
+    if [ "$UPNEXT_OK" = 1 ] || [ "$COLLECTIONS_OK" = 1 ]; then
+        write_shelves
+    fi
 fi
 
 # 10. rescan
