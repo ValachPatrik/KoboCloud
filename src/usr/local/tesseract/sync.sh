@@ -54,6 +54,7 @@ COPY_OK=0
 MANIFEST_OK=0
 UPNEXT_OK=0
 COLLECTIONS_OK=0
+SHELVES_REFUSED=0
 DROP_ALLOWED=0
 MANIFEST_TIME=
 CHANGED=0
@@ -366,8 +367,10 @@ shelf_id() { # UUID-shaped id derived from the shelf name
 
 load_shelves() { # keeps only lines whose id derives from their name: the list is on FAT and can be edited
     : > "$WORK/shelves"
+    SHELVES_REFUSED=0
     [ -f "$SHELVES" ] || return
     if ! printable "$SHELVES"; then
+        SHELVES_REFUSED=1
         log "shelf list refused: a byte outside printable ASCII"
         return
     fi
@@ -380,10 +383,12 @@ load_shelves() { # keeps only lines whose id derives from their name: the list i
     done < "$WORK/shelves.raw"
 }
 
-save_shelves() {
-    [ -f "$SHELVES" ] && cmp -s "$WORK/shelves.new" "$SHELVES" && return
+save_shelves() { # save_shelves [file]: the list to save, default shelves.new
+    [ "$SHELVES_REFUSED" = 1 ] && return
+    list=${1:-$WORK/shelves.new}
+    [ -f "$SHELVES" ] && cmp -s "$list" "$SHELVES" && return
     guard
-    cp "$WORK/shelves.new" "$HOME_DIR/shelves.tmp" && mv -f "$HOME_DIR/shelves.tmp" "$SHELVES"
+    cp "$list" "$HOME_DIR/shelves.tmp" && mv -f "$HOME_DIR/shelves.tmp" "$SHELVES"
     flush
 }
 
@@ -611,6 +616,10 @@ write_shelves() { # Up next and the category shelves, in one transaction, only w
         return
     fi
     { echo ".timeout 5000"; echo "begin immediate;"; cat "$WORK/shelves.sql"; echo "commit;"; } > "$WORK/shelves.run"
+    if [ "$COLLECTIONS_OK" = 1 ]; then
+        cat "$WORK/shelves" "$WORK/shelves.new" | LC_ALL=C sort -u > "$WORK/shelves.union"
+        save_shelves "$WORK/shelves.union"
+    fi
     guard
     # the SQL goes on stdin: a run with many rows is longer than one argv string may be
     if ! "$SQLITE" -safe -bail "$DB" < "$WORK/shelves.run" >>"$LOG" 2>&1; then

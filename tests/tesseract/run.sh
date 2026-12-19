@@ -672,7 +672,7 @@ collections_refused_case() { # <description>: the collections file in place must
 }
 
 test_collections_refused() {
-    for c in nonprintable version count name upnext localname notinmanifest dupline dupcase cr notab long digit; do
+    for c in nonprintable version count name upnext localname notinmanifest dupline dupcase cr notab long long42 digit; do
         setup "collections_refused_$c"
         book id:aaa1 first-book.epub 100
         book id:bbb2 second-book.epub 100
@@ -693,10 +693,20 @@ test_collections_refused() {
             cr) edit "2s/\$/$(printf '\r')/" ;;
             notab) edit "2s/$TAB/ /" ;;
             long) edit '2s/^Business/Abcdefghijklmnopqrstuvwxyz abcdefghijklmnop/' ;;
+            long42) edit '2s/^Business/Abcdefghijklmnopqrstuvwxyz abcdefghijklmno/' ;;
             digit) edit '2s/^Business/9 Business/' ;;
         esac
         collections_refused_case "$c"
     done
+}
+
+test_collections_name_41_characters() {
+    name41="Abcdefghijklmnopqrstuvwxyz abcdefghijklmn"
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    collections "$name41${TAB}first-book.epub"
+    run_sync
+    check "41 characters: result ok" [ "$(status result)" = ok ]
+    check "41 characters: shelf written" [ "$(live_books "$name41")" = "file:///mnt/onboard/tesseract/first-book.epub " ]
 }
 
 test_collections_name_collision() {
@@ -775,9 +785,26 @@ test_collections_list_nonprintable() {
     run_sync
     put_byte "$R/$SHELVES_FILE" "$(shelf_uuid Business)" 'b"\x00"'
     collections
+    cp "$R/$SHELVES_FILE" "$T/list.refused"
     sleep 1; run_sync
     check "list with NUL: logged" grep -q 'shelf list refused' "$R"/mnt/onboard/.adds/tesseract/logs/*.log
     check "list with NUL: nothing deleted" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+    check "list with NUL: list not overwritten" cmp -s "$R/$SHELVES_FILE" "$T/list.refused"
+}
+
+test_collections_stop_after_commit() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    collections "Business${TAB}first-book.epub"
+    rm "$R/usr/local/tesseract/sqlite3"
+    {
+        echo '#!/bin/sh'
+        echo "$(command -v sqlite3) \"\$@\" || exit \$?"
+        echo 'case " $* " in *" -bail "*) kill -TERM $PPID ;; esac'
+    } > "$R/usr/local/tesseract/sqlite3"
+    chmod 755 "$R/usr/local/tesseract/sqlite3"
+    run_sync
+    check "stopped after the commit: shelf written" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+    check "stopped after the commit: shelf on the list" grep -q "^Business$TAB" "$R/$SHELVES_FILE"
 }
 
 test_collections_list_line_refused() {
@@ -801,7 +828,7 @@ test_collections_write_failed() {
     check "result collection_failed" [ "$(status result)" = collection_failed ]
     check "one transaction: no Business shelf" [ "$(sql "select count(*) from Shelf where Name='Business'")" = 0 ]
     check "one transaction: no Up next shelf" [ "$(sql "select count(*) from Shelf where Name='Up next'")" = 0 ]
-    check "no shelf list after a failed write" [ ! -e "$R/$SHELVES_FILE" ]
+    check "failed write: the list keeps the names for the next run" [ "$(cut -f1 "$R/$SHELVES_FILE" | sort | tr '\n' ' ')" = "Business Fiction " ]
 }
 
 put_byte() { # put_byte <file> <text> <python bytes literal to add after the text>
