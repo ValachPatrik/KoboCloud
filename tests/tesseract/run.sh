@@ -668,6 +668,7 @@ test_collections_add() {
     check "book added to the matched shelf" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub file:///mnt/onboard/tesseract/second-book.epub file:///mnt/onboard/tesseract/third-book.pdf " ]
     check "add of a present book: no duplicate row" [ "$(sql "select count(*) from ShelfContent where ShelfName='Business'")" = 3 ]
     check "last id 6" [ "$(cat "$R/$LAST_FILE")" = 6 ]
+    check "add of a book: shelf LastModified set" [ "$(modified Business)" != "$biz" ]
 }
 
 test_collections_name_41_characters() {
@@ -685,8 +686,11 @@ test_collections_remove() {
     manifest; upnext first-book.epub
     collections "$(ch 1 add Business first-book.epub)" "$(ch 2 add Business second-book.epub)"
     run_sync
+    biz=$(modified Business)
     collections "$(ch 3 remove Business first-book.epub)" "$(ch 4 remove Business third-book.epub)"
     sleep 1; run_sync
+    check "remove of a book: shelf LastModified set" [ "$(modified Business)" != "$biz" ]
+    biz=$(modified Business)
     check "result ok" [ "$(status result)" = ok ]
     check "book taken off" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/second-book.epub " ]
     check "row marked deleted" [ "$(sql "select _IsDeleted from ShelfContent where ShelfName='Business' and ContentId='file:///mnt/onboard/tesseract/first-book.epub'")" = true ]
@@ -696,6 +700,7 @@ test_collections_remove() {
     collections "$(ch 5 remove BUSINESS first-book.epub)"
     sleep 1; run_sync
     check "remove of an absent book: no write" [ "$(sql "select DateModified from ShelfContent where ShelfName='Business' and ContentId='file:///mnt/onboard/tesseract/first-book.epub'")" = "$stamp" ]
+    check "remove of an absent book: shelf not written" [ "$(modified Business)" = "$biz" ]
     check "last id 5" [ "$(cat "$R/$LAST_FILE")" = 5 ]
 }
 
@@ -863,16 +868,39 @@ test_collections_user_edit_kept() {
     check "device shelf row untouched" [ "$(modified Travel)" = 2026-01-01T00:00:00Z ]
 }
 
-test_collections_stop_after_commit() {
-    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
-    collections "$(ch 1 add Business first-book.epub)" "$(ch 2 add Business not-here.epub)"
+stop_fake_sqlite() { # stop_fake_sqlite <shell line>: a sqlite3 that runs the line after the -bail write
     rm "$R/usr/local/tesseract/sqlite3"
     {
         echo '#!/bin/sh'
         echo "$(command -v sqlite3) \"\$@\" || exit \$?"
-        echo 'case " $* " in *" -bail "*) kill -TERM $PPID ;; esac'
+        echo "case \" \$* \" in *\" -bail \"*) $1 ;; esac"
     } > "$R/usr/local/tesseract/sqlite3"
     chmod 755 "$R/usr/local/tesseract/sqlite3"
+}
+
+test_collections_stop_signal_during_write() {
+    book id:aaa1 first-book.epub 100
+    book id:bbb2 second-book.epub 100
+    manifest; upnext first-book.epub
+    collections "$(ch 1 add Fiction first-book.epub)" "$(ch 2 rename Fiction Novels)" "$(ch 3 add Fiction second-book.epub)"
+    stop_fake_sqlite 'kill -TERM $PPID'
+    run_sync
+    check "stop signal held: result usb_stopped" [ "$(status result)" = usb_stopped ]
+    check "stop signal held: last id saved first" [ "$(cat "$R/$LAST_FILE")" = 3 ]
+    check "stop signal held: status has the last id" [ "$(status collections_last)" = 3 ]
+    rm "$R/usr/local/tesseract/sqlite3"
+    ln -s "$(command -v sqlite3)" "$R/usr/local/tesseract/sqlite3"
+    sleep 1; run_sync
+    check "next run: result ok" [ "$(status result)" = ok ]
+    check "next run: no replay, Fiction has the second book only" [ "$(live_books Fiction)" = "file:///mnt/onboard/tesseract/second-book.epub " ]
+    check "next run: Novels has the first book" [ "$(live_books Novels)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+    check "next run: no skip" [ "$(status collections_skipped)" = - ]
+}
+
+test_collections_stop_before_save() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    collections "$(ch 1 add Business first-book.epub)" "$(ch 2 add Business not-here.epub)"
+    stop_fake_sqlite "echo '/dev/mmcblk0p3 /mnt/onboard vfat ro 0 0' > '$R/proc/mounts'"
     run_sync
     check "stopped after the commit: shelf written" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
     check "stopped after the commit: result usb_stopped" [ "$(status result)" = usb_stopped ]
@@ -880,12 +908,41 @@ test_collections_stop_after_commit() {
     check "stopped after the commit: skips not saved" [ ! -e "$R/$SKIP_FILE" ]
     rm "$R/usr/local/tesseract/sqlite3"
     ln -s "$(command -v sqlite3)" "$R/usr/local/tesseract/sqlite3"
+    echo "/dev/mmcblk0p3 /mnt/onboard vfat rw,noatime 0 0" > "$R/proc/mounts"
     sleep 1; run_sync
     check "next run: result ok" [ "$(status result)" = ok ]
     check "next run: same ids again, no duplicate row" [ "$(sql "select count(*) from ShelfContent where ShelfName='Business'")" = 1 ]
     check "next run: one shelf" [ "$(sql "select count(*) from Shelf where Name='Business'")" = 1 ]
     check "next run: last id saved" [ "$(cat "$R/$LAST_FILE")" = 2 ]
     check "next run: skip saved" [ "$(cat "$R/$SKIP_FILE")" = 2 ]
+}
+
+test_collections_skip_file_flushed_first() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    collections "$(ch 1 add Business not-here.epub)"
+    rm "$T/bin/sync"
+    {
+        echo '#!/bin/sh'
+        echo "[ -e '$R/$SKIP_FILE' ] && [ ! -e '$R/$LAST_FILE' ] && echo skip-only >> '$T/flushes'"
+        echo 'exit 0'
+    } > "$T/bin/sync"
+    chmod 755 "$T/bin/sync"
+    run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "a flush with the skip file saved and the last id not yet" grep -q skip-only "$T/flushes"
+}
+
+test_collections_other_type_skipped() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    sql "insert into Shelf values('2026-01-01T00:00:00Z','system-shelf','Kobo Plus','2026-01-01T00:00:00Z','Kobo Plus','SystemTag','false','true','true')"
+    sql "insert into ShelfContent values('Kobo Plus','file:///mnt/onboard/tesseract/first-book.epub','2026-01-01T00:00:00Z','false','true')"
+    collections "$(ch 1 remove 'kobo plus' first-book.epub)" "$(ch 2 rename 'Kobo Plus' Store)" \
+        "$(ch 3 delete 'Kobo Plus' -)" "$(ch 4 delete Nothing -)"
+    run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "shelf of another type untouched" [ "$(sql "select Name || ' ' || LastModified || ' ' || _IsDeleted from Shelf where Id='system-shelf'")" = "Kobo Plus 2026-01-01T00:00:00Z false" ]
+    check "its row untouched" [ "$(live_books 'Kobo Plus')" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+    check "changes to a shelf of another type skipped; a missing shelf is applied" [ "$(status collections_skipped)" = 1,2,3 ]
 }
 
 test_collections_write_failed() {

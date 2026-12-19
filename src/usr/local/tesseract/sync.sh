@@ -378,6 +378,7 @@ save_collection_ids() { # save_collection_ids <file of new skipped ids>: skips f
         guard
         cp "$WORK/collections.skipped.new" "$HOME_DIR/collections.skipped.tmp" \
             && mv -f "$HOME_DIR/collections.skipped.tmp" "$COLL_SKIP_FILE"
+        flush
         mv -f "$WORK/collections.skipped.new" "$WORK/collections.skipped"
     fi
     guard
@@ -561,6 +562,7 @@ collections_plan() { # SQL of each change above the last id goes to $WORK/collec
         sid="(select Id from Shelf where lower(Name) = lower('$sn') and _IsDeleted = 'false' and Type = 'UserTag' order by Name = '$sn' desc, Id limit 1)"
         sname="(select Name from Shelf where Id = $sid)"
         go="not exists (select 1 from temp.skip where id = '$qi')"
+        other="exists (select 1 from Shelf where lower(Name) = lower('$sn') and _IsDeleted = 'false' and Type <> 'UserTag')"
         case $op in
             add)
                 if ! awk -F"$TAB" -v n="$arg" '$3 == n { f = 1 } END { exit !f }' "$WORK/state" || [ ! -f "$BOOKS/$arg" ]; then
@@ -569,8 +571,7 @@ collections_plan() { # SQL of each change above the last id goes to $WORK/collec
                     continue
                 fi
                 cid=$(sqlq "file://$DEVICE_BOOKS/$arg")
-                echo "insert or ignore into temp.skip select '$qi'
-  where exists (select 1 from Shelf where lower(Name) = lower('$sn') and _IsDeleted = 'false' and Type <> 'UserTag');"
+                echo "insert or ignore into temp.skip select '$qi' where $other;"
                 # a renamed shelf can hold the derived id: then derive it from the name and the change id
                 for si in "$(shelf_id "$name")" "$(shelf_id "$name $id")"; do
                     si=$(sqlq "$si")
@@ -581,6 +582,8 @@ insert into Shelf(CreationDate, Id, InternalName, LastModified, Name, Type, _IsD
   where not exists (select 1 from Shelf where Id = '$si') and $sid is null and $go;"
                 done
                 echo "insert or ignore into temp.skip select '$qi' where $sid is null;
+update Shelf set LastModified = '$t' where Id = $sid and $go
+  and not exists (select 1 from ShelfContent where ShelfName = $sname and ContentId = '$cid' and _IsDeleted = 'false');
 update ShelfContent set _IsDeleted = 'false', DateModified = '$t'
   where ShelfName = $sname and ContentId = '$cid' and _IsDeleted <> 'false' and $go;
 insert into ShelfContent(ShelfName, ContentId, DateModified, _IsDeleted, _IsSynced)
@@ -588,12 +591,16 @@ insert into ShelfContent(ShelfName, ContentId, DateModified, _IsDeleted, _IsSync
   where $sid is not null and not exists (select 1 from ShelfContent where ShelfName = $sname and ContentId = '$cid') and $go;" ;;
             remove)
                 cid=$(sqlq "file://$DEVICE_BOOKS/$arg")
-                echo "update ShelfContent set _IsDeleted = 'true', DateModified = '$t'
+                echo "insert or ignore into temp.skip select '$qi' where $sid is null and $other;
+update Shelf set LastModified = '$t' where Id = $sid
+  and exists (select 1 from ShelfContent where ShelfName = $sname and ContentId = '$cid' and _IsDeleted = 'false');
+update ShelfContent set _IsDeleted = 'true', DateModified = '$t'
   where ShelfName = $sname and ContentId = '$cid' and _IsDeleted = 'false';" ;;
             rename)
                 # rows of a deleted shelf of the new name can hold a ContentId: reuse them, the key is (ShelfName, ContentId)
                 moved="ShelfName = $sname and ShelfName <> '$qa'"
-                echo "insert or ignore into temp.skip select '$qi' where $sid is not null
+                echo "insert or ignore into temp.skip select '$qi' where $sid is null and $other;
+insert or ignore into temp.skip select '$qi' where $sid is not null
   and exists (select 1 from Shelf where lower(Name) = lower('$qa') and lower(Name) <> lower('$sn') and _IsDeleted = 'false');
 update ShelfContent set _IsDeleted = 'false', DateModified = '$t' where ShelfName = '$qa' and _IsDeleted <> 'false'
   and ContentId in (select ContentId from ShelfContent where $moved and _IsDeleted = 'false') and $go;
@@ -604,7 +611,8 @@ update ShelfContent set ShelfName = '$qa', DateModified = '$t' where $moved
 update Shelf set Name = '$qa', InternalName = '$qa', LastModified = '$t' where Id = $sid and Name <> '$qa' and $go;" ;;
             delete)
                 # rows stay when another live shelf has the exact name
-                echo "update ShelfContent set _IsDeleted = 'true', DateModified = '$t' where ShelfName = $sname and _IsDeleted = 'false'
+                echo "insert or ignore into temp.skip select '$qi' where $sid is null and $other;
+update ShelfContent set _IsDeleted = 'true', DateModified = '$t' where ShelfName = $sname and _IsDeleted = 'false'
   and not exists (select 1 from Shelf where Name = $sname and Id <> $sid and _IsDeleted = 'false');
 update Shelf set _IsDeleted = 'true', LastModified = '$t' where Id = $sid;" ;;
         esac
@@ -635,11 +643,17 @@ write_shelves() { # Up next and the collection changes, in one transaction, only
         echo "select 'skip ' || id from temp.skip order by id;"
         echo "select 'changes ' || (total_changes() - (select count(*) from temp.skip));"
     } > "$WORK/shelves.run"
+    # a stop between the commit and the saved ids would apply the changes again, and a sequence of
+    # changes that match shelves by name is not idempotent: hold the stop signal until the ids are saved
+    STOP_PENDING=0
+    trap 'STOP_PENDING=1' TERM INT
     guard
     # the SQL goes on stdin: a run with many rows is longer than one argv string may be
     if ! "$SQLITE" -safe -bail "$DB" < "$WORK/shelves.run" > "$WORK/shelves.out" 2>>"$LOG"; then
         flush
         fail collection_failed "collection write"
+        trap on_stop TERM INT
+        [ "$STOP_PENDING" = 1 ] && on_stop
         return
     fi
     flush
@@ -648,6 +662,8 @@ write_shelves() { # Up next and the collection changes, in one transaction, only
         sed -n 's/^skip //p' "$WORK/shelves.out" > "$WORK/skipped.ids"
         save_collection_ids "$WORK/skipped.ids"
     fi
+    trap on_stop TERM INT
+    [ "$STOP_PENDING" = 1 ] && on_stop
     check=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" "pragma integrity_check;" </dev/null 2>>"$LOG")
     if [ "$check" != ok ]; then
         fail collection_failed "integrity check after the collection write"
