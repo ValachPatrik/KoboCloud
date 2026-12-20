@@ -426,7 +426,7 @@ test_db_copy() {
     f=$(ls "$D"/files/sync/db/*)
     check "copy path" sh -c "basename '$f' | grep -Eq '^[0-9]{8}T[0-9]{6}Z\.sqlite\.gz$'"
     gunzip -c "$f" > "$T/copy.sqlite"
-    check "user table cleared" [ "$(sqlite3 "$T/copy.sqlite" 'select count(*) from user')" = 0 ]
+    check "user table gone" [ "$(sqlite3 "$T/copy.sqlite" "select count(*) from sqlite_master where name='user'")" = 0 ]
     check "content kept" [ "$(sqlite3 "$T/copy.sqlite" 'select count(*) from content')" = 1 ]
     check "db_sha256 is the hash of the uploaded file" [ "$(status db_sha256)" = "$(sha256sum < "$f" | cut -c1-64)" ]
     sleep 1
@@ -442,6 +442,67 @@ test_db_copy() {
     run_sync
     check "changed copy: upload" [ "$(db_uploads)" = 3 ]
     check "live database user table untouched" [ "$(sql 'select count(*) from user')" = 1 ]
+}
+
+test_db_copy_reduced() {
+    rm -f "$R/mnt/onboard/.kobo/KoboReader.sqlite"
+    sqlite3 "$R/mnt/onboard/.kobo/KoboReader.sqlite" "pragma journal_mode=wal" > /dev/null
+    sqlite3 "$R/mnt/onboard/.kobo/KoboReader.sqlite" < "$HERE/fixtures/koboreader_schema.sql"
+    sql "
+create table content_keys(x TEXT); insert into content_keys values('MARK-keys');
+create table OverDriveCards(x TEXT); insert into OverDriveCards values('MARK-card');
+create table Wishlist(x TEXT); insert into Wishlist values('MARK-wish');
+create view V as select ContentID from content;
+create trigger Tr after insert on Shelf begin select 1; end;
+insert into user(UserID,UserKey) values('MARK-user','k');
+insert into DbVersion values(170);
+insert into content(ContentID,ContentType,MimeType,___UserID,AnnotationsSyncToken,DownloadUrl) values('c1','6','application/epub+zip','MARK-owner','MARK-token','https://MARK-url');
+insert into Bookmark(BookmarkID,VolumeID,ContentID,StartContainerPath,StartContainerChildIndex,StartOffset,EndContainerPath,EndContainerChildIndex,EndOffset,UserID) values('b1','v1','c1','s',0,0,'e',0,0,'MARK-bookmark-user');
+insert into Shelf(Id,Name) values('s1','Mine');
+insert into ShelfContent(ShelfName,ContentId) values('Mine','c1');"
+    book id:aaa1 first-book.epub 100; manifest; upnext
+    run_sync
+    f=$(ls "$D"/files/sync/db/*)
+    gunzip -c "$f" > "$T/copy.sqlite"
+    tables=$(sqlite3 "$T/copy.sqlite" "select lower(name) from sqlite_master where type='table' order by 1" | tr '\n' ' ')
+    check "copy holds only the kept tables: $tables" [ "$tables" = "bookmark content dbversion shelf shelfcontent " ]
+    check "copy holds no view and no trigger" [ "$(sqlite3 "$T/copy.sqlite" "select count(*) from sqlite_master where type in ('view','trigger')")" = 0 ]
+    check "copy holds no marker value" [ "$(gunzip -c "$f" | grep -c MARK)" = 0 ]
+    check "content kept" [ "$(sqlite3 "$T/copy.sqlite" 'select count(*) from content')" = 1 ]
+    check "Bookmark kept" [ "$(sqlite3 "$T/copy.sqlite" 'select count(*) from Bookmark')" = 1 ]
+    check "Shelf kept" [ "$(sqlite3 "$T/copy.sqlite" 'select count(*) from Shelf')" = 1 ]
+    check "ShelfContent kept" [ "$(sqlite3 "$T/copy.sqlite" 'select count(*) from ShelfContent')" = 1 ]
+    check "DbVersion kept" [ "$(sqlite3 "$T/copy.sqlite" 'select count(*) from DbVersion')" = 1 ]
+    check "NOT NULL account column is empty" [ "$(sqlite3 "$T/copy.sqlite" "select quote(___UserID) from content")" = "''" ]
+    check "nullable content account columns are NULL" [ "$(sqlite3 "$T/copy.sqlite" "select quote(AnnotationsSyncToken)||quote(DownloadUrl) from content")" = NULLNULL ]
+    check "nullable Bookmark account column is NULL" [ "$(sqlite3 "$T/copy.sqlite" "select quote(UserID) from Bookmark")" = NULL ]
+    check "live database keeps the user row" [ "$(sql 'select count(*) from user')" = 1 ]
+    check "live database keeps the account tables" [ "$(sql 'select count(*) from content_keys') $(sql 'select count(*) from OverDriveCards')" = "1 1" ]
+    check "live database keeps the view and the trigger" [ "$(sql "select count(*) from sqlite_master where name in ('V','Tr')")" = 2 ]
+}
+
+fake_sqlite() { # fake_sqlite <case pattern>: the package sqlite3 fails on a call whose arguments match
+    rm "$R/usr/local/tesseract/sqlite3"
+    printf '#!/bin/sh\ncase "$*" in %s) echo "disk full" >&2; exit 1;; esac\nexec %s "$@"\n' "$1" "$(command -v sqlite3)" > "$R/usr/local/tesseract/sqlite3"
+    chmod +x "$R/usr/local/tesseract/sqlite3"
+}
+
+copy_failed_checks() { # copy_failed_checks <log text>
+    book id:aaa1 first-book.epub 100; manifest; upnext
+    run_sync
+    check "no copy uploaded" [ "$(db_uploads)" = 0 ]
+    check "result is copy_failed" [ "$(status result)" = copy_failed ]
+    check "log names the step: $1" grep -q "result copy_failed: $1" "$R"/mnt/onboard/.adds/tesseract/logs/*.log
+}
+
+test_db_copy_list_fails() {
+    fake_sqlite '*sqlite_schema*'
+    copy_failed_checks "account data list"
+}
+
+test_db_copy_removal_fails() {
+    fake_sqlite '*vacuum\;*'
+    copy_failed_checks "account data removal"
 }
 
 test_delete_allowed() {
@@ -616,7 +677,7 @@ test_sql_safe_mode() {
     rm "$R/usr/local/tesseract/sqlite3"
     {
         echo '#!/bin/sh'
-        echo 'case " $* " in *" -safe "*|*".backup "*|*"delete from user; vacuum;"*) ;; *) echo "sqlite3 call without -safe: $*" >> "$UNSAFE_LOG"; exit 1 ;; esac'
+        echo 'case " $* " in *" -safe "*|*".backup "*|*"vacuum;"*) ;; *) echo "sqlite3 call without -safe: $*" >> "$UNSAFE_LOG"; exit 1 ;; esac'
         echo "exec $(command -v sqlite3) \"\$@\""
     } > "$R/usr/local/tesseract/sqlite3"
     chmod 755 "$R/usr/local/tesseract/sqlite3"

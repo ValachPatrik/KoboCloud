@@ -402,8 +402,23 @@ copy_database() {
         fail copy_failed "database backup"
         return
     fi
-    if ! "$SQLITE" "$copy" "delete from user; vacuum;" </dev/null >>"$LOG" 2>&1; then
-        fail copy_failed "user table clear"
+    # The reduced copy has the same shape as the copy that the Pi writes (reduce_copy in bot/kobo.py).
+    # pragma_table_info as a table function needs SQLite 3.16; the package sqlite3 is 3.50.4.
+    if ! reduce=$("$SQLITE" -safe "$copy" "
+select 'drop view \"'||replace(name,'\"','\"\"')||'\";' from sqlite_schema where type='view';
+select 'drop trigger \"'||replace(name,'\"','\"\"')||'\";' from sqlite_schema where type='trigger';
+select 'drop table \"'||replace(name,'\"','\"\"')||'\";' from sqlite_schema where type='table'
+    and lower(name) not in ('content','bookmark','shelf','shelfcontent','dbversion') and name not like 'sqlite\_%' escape '\';
+select 'update content set \"'||replace(name,'\"','\"\"')||'\"='||case when \"notnull\" then '''''' else 'null' end||';'
+    from pragma_table_info('content') where name in ('___UserID','AnnotationsSyncToken','DownloadUrl');
+select 'update Bookmark set \"'||replace(name,'\"','\"\"')||'\"='||case when \"notnull\" then '''''' else 'null' end||';'
+    from pragma_table_info('Bookmark') where name='UserID';" </dev/null 2>>"$LOG"); then
+        fail copy_failed "account data list"
+        return
+    fi
+    if ! "$SQLITE" "$copy" "$reduce
+vacuum;" </dev/null >>"$LOG" 2>&1; then
+        fail copy_failed "account data removal"
         return
     fi
     raw=$(sha256sum < "$copy" | cut -c1-64)
