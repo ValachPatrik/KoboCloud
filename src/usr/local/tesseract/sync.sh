@@ -26,6 +26,7 @@ TMP=$ROOT/tmp
 LOCK=$TMP/tesseract.lock
 WORK=$TMP/tesseract.work.$$
 LOG=$TMP/tesseract-sync.$$.log
+UDEVLOG=$TMP/tesseract-udev.log
 
 # Nickel stores the book path without our fake root.
 DEVICE_BOOKS=/mnt/onboard/tesseract
@@ -95,7 +96,7 @@ onboard_rw() {
 }
 
 guard() { # call before each write to /mnt/onboard
-    onboard_rw || on_stop
+    onboard_rw || on_stop "guard: /mnt/onboard opts=${opts:--}"
 }
 
 flush() { sync; }
@@ -130,15 +131,27 @@ cleanup() {
     [ "$OWN_LOCK" = 1 ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = $$ ] && rm -rf "$LOCK"
 }
 
-on_stop() { # USB storage became active, or the USB rule sent TERM
+on_stop() { # on_stop <reason>: USB storage became active, or a stop signal came
     trap '' TERM INT
     [ -n "$CURL_PID" ] && kill "$CURL_PID" 2>/dev/null
     CURL_PID=
     RESULT=usb_stopped
-    log "stopped: USB storage active or stop signal"
+    log "stopped: $1"
+    [ -f "$LOCK/stopreason" ] && log "stop reason: $(cat "$LOCK/stopreason")"
+    onboard_rw
+    log "mount at stop: ${opts:--}"
+    tail -n 20 "$UDEVLOG" >> "$LOG" 2>/dev/null
     # network only: no write to /mnt/onboard from here
-    [ "$HAVE_TOKEN" = 1 ] && upload_status
+    if [ "$HAVE_TOKEN" = 1 ]; then
+        upload_status
+        dbx_upload /sync/stop.log "$LOG" overwrite || log "stop log upload failed"
+    fi
     exit 1
+}
+
+stop_traps() {
+    trap 'on_stop "signal TERM"' TERM
+    trap 'on_stop "signal INT"' INT
 }
 
 start_watcher() {
@@ -146,7 +159,7 @@ start_watcher() {
     (
         while sleep 1; do
             kill -0 "$main" 2>/dev/null || exit 0
-            onboard_rw || { kill -TERM "$main"; exit 0; }
+            onboard_rw || { echo "watcher: /mnt/onboard opts=${opts:--}" > "$LOCK/stopreason"; kill -TERM "$main"; exit 0; }
         done
     ) </dev/null >/dev/null 2>&1 &
     WATCHER=$!
@@ -660,15 +673,16 @@ write_shelves() { # Up next and the collection changes, in one transaction, only
     } > "$WORK/shelves.run"
     # a stop between the commit and the saved ids would apply the changes again, and a sequence of
     # changes that match shelves by name is not idempotent: hold the stop signal until the ids are saved
-    STOP_PENDING=0
-    trap 'STOP_PENDING=1' TERM INT
+    STOP_PENDING=
+    trap 'STOP_PENDING=TERM' TERM
+    trap 'STOP_PENDING=INT' INT
     guard
     # the SQL goes on stdin: a run with many rows is longer than one argv string may be
     if ! "$SQLITE" -safe -bail "$DB" < "$WORK/shelves.run" > "$WORK/shelves.out" 2>>"$LOG"; then
         flush
         fail collection_failed "collection write"
-        trap on_stop TERM INT
-        [ "$STOP_PENDING" = 1 ] && on_stop
+        stop_traps
+        [ -n "$STOP_PENDING" ] && on_stop "signal $STOP_PENDING"
         return
     fi
     flush
@@ -677,8 +691,8 @@ write_shelves() { # Up next and the collection changes, in one transaction, only
         sed -n 's/^skip //p' "$WORK/shelves.out" > "$WORK/skipped.ids"
         save_collection_ids "$WORK/skipped.ids"
     fi
-    trap on_stop TERM INT
-    [ "$STOP_PENDING" = 1 ] && on_stop
+    stop_traps
+    [ -n "$STOP_PENDING" ] && on_stop "signal $STOP_PENDING"
     check=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" "pragma integrity_check;" </dev/null 2>>"$LOG")
     if [ "$check" != ok ]; then
         fail collection_failed "integrity check after the collection write"
@@ -728,7 +742,7 @@ keep_log() {
 
 mkdir -p "$TMP"
 trap cleanup EXIT
-trap on_stop TERM INT
+stop_traps
 
 # 1. lock
 if ! take_lock; then

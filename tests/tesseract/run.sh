@@ -323,6 +323,8 @@ test_watcher_stops_run() {
     check "no book" [ ! -e "$R/mnt/onboard/tesseract/first-book.epub" ]
     check "no log copy on onboard" [ -z "$(ls -A "$R/mnt/onboard/.adds/tesseract/logs" 2>/dev/null)" ]
     check "lock released" [ ! -e "$R/tmp/tesseract.lock" ]
+    check "stop log: the watcher saw the mount options" grep -q 'stop reason: watcher: /mnt/onboard opts=ro$' "$D/files/sync/stop.log"
+    check "stop log: the TERM of the watcher" grep -q 'stopped: signal TERM$' "$D/files/sync/stop.log"
     kill $pid 2>/dev/null
 }
 
@@ -342,6 +344,9 @@ test_usb_rule_stops_run() {
     check "result usb_stopped" [ "$(status result)" = usb_stopped ]
     sleep 1
     check "USB script ran sync" grep -q sync "$D/sync.log"
+    check "stop log: signal TERM" grep -q 'stopped: signal TERM$' "$D/files/sync/stop.log"
+    check "stop log: the udev event that sent it" grep -q "udev: .* online=1 .* term $lp\$" "$D/files/sync/stop.log"
+    check "stop log: the mount options at the stop" grep -q 'mount at stop: rw,noatime,nodiratime$' "$D/files/sync/stop.log"
     kill $pid 2>/dev/null
 }
 
@@ -362,6 +367,26 @@ test_usb_rule_harmless() {
     kill $other 2>/dev/null
     sleep 1
     check "sync ran on each event" [ "$(grep -c sync "$D/sync.log")" = 3 ]
+    check "udev log: one line per event" [ "$(grep -c ' udev: ' "$R/tmp/tesseract-udev.log")" = 3 ]
+    check "udev log: event without a supply online" grep -q ' online=- ' "$R/tmp/tesseract-udev.log"
+    check "udev log: no signal to another process" sh -c "! grep -q ' term ' '$R/tmp/tesseract-udev.log'"
+}
+
+test_udev_log_fields() {
+    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_NAME='mc13892_bat' POWER_SUPPLY_ONLINE=1 \
+        POWER_SUPPLY_STATUS='Not charging' POWER_SUPPLY_TYPE='Battery;x' DEVPATH=/devices/platform/bat $TEST_SH "$USB_SH"
+    line=$(grep ' udev: ' "$R/tmp/tesseract-udev.log")
+    check "udev log: fields, unsafe characters removed: $line" sh -c "printf '%s' '$line' | grep -Eq ' udev: devpath=/devices/platform/bat name=mc13892_bat online=1 status=Notcharging type=Batteryx\$'"
+}
+
+test_udev_log_bounded() {
+    i=0; while [ $i -lt 120 ]; do
+        TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_NAME=b$i $TEST_SH "$USB_SH"
+        i=$((i + 1))
+    done
+    n=$(grep -c '' "$R/tmp/tesseract-udev.log")
+    check "udev log bounded: $n lines" [ "$n" -le 60 ]
+    check "udev log keeps the newest event" grep -q ' name=b119 ' "$R/tmp/tesseract-udev.log"
 }
 
 test_no_secret_in_output() {
@@ -965,6 +990,7 @@ test_collections_stop_before_save() {
     run_sync
     check "stopped after the commit: shelf written" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
     check "stopped after the commit: result usb_stopped" [ "$(status result)" = usb_stopped ]
+    check "stop log: the guard saw the mount options" grep -q 'stopped: guard: /mnt/onboard opts=ro$' "$D/files/sync/stop.log"
     check "stopped after the commit: last id not saved" [ ! -e "$R/$LAST_FILE" ]
     check "stopped after the commit: skips not saved" [ ! -e "$R/$SKIP_FILE" ]
     rm "$R/usr/local/tesseract/sqlite3"
