@@ -384,10 +384,14 @@ test_battery_event_no_signal() { # PAT-274: a charging Kobo sends these about ev
     TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_NAME=bd71827_bat POWER_SUPPLY_ONLINE=1 \
         POWER_SUPPLY_STATUS=Charging $TEST_SH "$USB_SH"
     check "battery event without a type: no signal" kill -0 $other
+    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_NAME=bd71827_ac POWER_SUPPLY_ONLINE=2 \
+        POWER_SUPPLY_TYPE=Mains $TEST_SH "$USB_SH"
+    check "charger event with online=2: no signal" kill -0 $other
     TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_NAME=bd71827_ac POWER_SUPPLY_ONLINE=1 \
         POWER_SUPPLY_TYPE=Mains $TEST_SH "$USB_SH"
-    check "a supply that came online still stops the sync" sh -c "! kill -0 $other 2>/dev/null"
-    check "udev log: no signal on the battery events" [ "$(grep -c ' term ' "$R/tmp/tesseract-udev.log")" = 1 ]
+    # the log line, not kill -0: the killed child can stay a zombie until this shell reaps it
+    check "a supply that came online still stops the sync" grep -q " name=bd71827_ac online=1 .* term $other\$" "$R/tmp/tesseract-udev.log"
+    check "udev log: no signal on the other events" [ "$(grep -c ' term ' "$R/tmp/tesseract-udev.log")" = 1 ]
     kill $other 2>/dev/null
 }
 
