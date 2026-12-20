@@ -365,7 +365,8 @@ test_usb_rule_harmless() {
     TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_ONLINE=1 $TEST_SH "$USB_SH"
     check "no lock: exit 0" [ $? = 0 ]
     kill $other 2>/dev/null
-    sleep 1
+    # busybox sh: a child that ends cuts the sleep builtin short, so wait for the lines
+    i=0; while [ "$(grep -c sync "$D/sync.log" 2>/dev/null)" != 3 ] && [ $i -lt 5 ]; do sleep 1; i=$((i + 1)); done
     check "sync ran on each event" [ "$(grep -c sync "$D/sync.log")" = 3 ]
     check "udev log: one line per event" [ "$(grep -c ' udev: ' "$R/tmp/tesseract-udev.log")" = 3 ]
     check "udev log: event without a supply online" grep -q ' online=- ' "$R/tmp/tesseract-udev.log"
