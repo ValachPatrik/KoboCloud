@@ -446,6 +446,7 @@ test_db_copy() {
 
 test_db_copy_reduced() {
     rm -f "$R/mnt/onboard/.kobo/KoboReader.sqlite"
+    sqlite3 "$R/mnt/onboard/.kobo/KoboReader.sqlite" "pragma journal_mode=wal" > /dev/null
     sqlite3 "$R/mnt/onboard/.kobo/KoboReader.sqlite" < "$HERE/fixtures/koboreader_schema.sql"
     sql "
 create table content_keys(x TEXT); insert into content_keys values('MARK-keys');
@@ -495,7 +496,7 @@ copy_failed_checks() { # copy_failed_checks <log text>
 }
 
 test_db_copy_list_fails() {
-    fake_sqlite '*-readonly*'
+    fake_sqlite '*sqlite_schema*'
     copy_failed_checks "account data list"
 }
 

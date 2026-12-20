@@ -404,7 +404,7 @@ copy_database() {
     fi
     # The reduced copy has the same shape as the copy that the Pi writes (reduce_copy in bot/kobo.py).
     # pragma_table_info as a table function needs SQLite 3.16; the package sqlite3 is 3.50.4.
-    if ! reduce=$("$SQLITE" -safe -readonly "$copy" "
+    if ! reduce=$("$SQLITE" -safe "$copy" "
 select 'drop view \"'||replace(name,'\"','\"\"')||'\";' from sqlite_schema where type='view';
 select 'drop trigger \"'||replace(name,'\"','\"\"')||'\";' from sqlite_schema where type='trigger';
 select 'drop table \"'||replace(name,'\"','\"\"')||'\";' from sqlite_schema where type='table'
