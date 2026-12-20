@@ -372,6 +372,25 @@ test_usb_rule_harmless() {
     check "udev log: no signal to another process" sh -c "! grep -q ' term ' '$R/tmp/tesseract-udev.log'"
 }
 
+test_battery_event_no_signal() { # PAT-274: a charging Kobo sends these about every 30 s
+    sleep 30 &
+    other=$!
+    mkdir -p "$R/tmp/tesseract.lock" "$R/proc/$other"
+    echo $other > "$R/tmp/tesseract.lock/pid"; date +%s > "$R/tmp/tesseract.lock/time"
+    printf 'sh\000/usr/local/tesseract/sync.sh\000' > "$R/proc/$other/cmdline"
+    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_NAME=bd71827_bat POWER_SUPPLY_ONLINE=1 \
+        POWER_SUPPLY_STATUS=Charging POWER_SUPPLY_TYPE=Battery $TEST_SH "$USB_SH"
+    check "battery event: no signal" kill -0 $other
+    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_NAME=bd71827_bat POWER_SUPPLY_ONLINE=1 \
+        POWER_SUPPLY_STATUS=Charging $TEST_SH "$USB_SH"
+    check "battery event without a type: no signal" kill -0 $other
+    TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_NAME=bd71827_ac POWER_SUPPLY_ONLINE=1 \
+        POWER_SUPPLY_TYPE=Mains $TEST_SH "$USB_SH"
+    check "a supply that came online still stops the sync" sh -c "! kill -0 $other 2>/dev/null"
+    check "udev log: no signal on the battery events" [ "$(grep -c ' term ' "$R/tmp/tesseract-udev.log")" = 1 ]
+    kill $other 2>/dev/null
+}
+
 test_udev_log_fields() {
     TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_NAME='mc13892_bat' POWER_SUPPLY_ONLINE=1 \
         POWER_SUPPLY_STATUS='Not charging' POWER_SUPPLY_TYPE='Battery;x' DEVPATH=/devices/platform/bat $TEST_SH "$USB_SH"
