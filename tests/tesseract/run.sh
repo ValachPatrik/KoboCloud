@@ -480,14 +480,28 @@ insert into ShelfContent(ShelfName,ContentId) values('Mine','c1');"
     check "live database keeps the view and the trigger" [ "$(sql "select count(*) from sqlite_master where name in ('V','Tr')")" = 2 ]
 }
 
-test_db_copy_reduce_fails() {
+fake_sqlite() { # fake_sqlite <case pattern>: the package sqlite3 fails on a call whose arguments match
     rm "$R/usr/local/tesseract/sqlite3"
-    printf '#!/bin/sh\ncase "$*" in *drop*) echo "disk full" >&2; exit 1;; esac\nexec %s "$@"\n' "$(command -v sqlite3)" > "$R/usr/local/tesseract/sqlite3"
+    printf '#!/bin/sh\ncase "$*" in %s) echo "disk full" >&2; exit 1;; esac\nexec %s "$@"\n' "$1" "$(command -v sqlite3)" > "$R/usr/local/tesseract/sqlite3"
     chmod +x "$R/usr/local/tesseract/sqlite3"
+}
+
+copy_failed_checks() { # copy_failed_checks <log text>
     book id:aaa1 first-book.epub 100; manifest; upnext
     run_sync
     check "no copy uploaded" [ "$(db_uploads)" = 0 ]
     check "result is copy_failed" [ "$(status result)" = copy_failed ]
+    check "log names the step: $1" grep -q "result copy_failed: $1" "$R"/mnt/onboard/.adds/tesseract/logs/*.log
+}
+
+test_db_copy_list_fails() {
+    fake_sqlite '*-readonly*'
+    copy_failed_checks "account data list"
+}
+
+test_db_copy_removal_fails() {
+    fake_sqlite '*vacuum\;*'
+    copy_failed_checks "account data removal"
 }
 
 test_delete_allowed() {
