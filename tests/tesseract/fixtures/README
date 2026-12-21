@@ -2,5 +2,7 @@ Response bodies from a recorded run of the Dropbox app "Tesseract Kobo" on 2026-
 
 token.json   POST https://api.dropbox.com/oauth2/token, grant_type=refresh_token
 upload.json  POST https://content.dropboxapi.com/2/files/upload
+download_409_not_found.json  POST https://content.dropboxapi.com/2/files/download of a missing file, HTTP 409 (recorded 2026-12-21)
+download_409_not_file.json   the same call on a folder, HTTP 409 (recorded 2026-12-21)
 files/download returns the file bytes; its metadata is in the Dropbox-API-Result header, which the script does not read.
 The probe file of that run, "tesseract probe\n" (16 bytes), has the content_hash 2ced6199cfda5ae851d6a283efd4a3c2e74b3fab075cdc815ec1deaea0b2e3f1 (test_content_hash_recorded).

@@ -745,6 +745,19 @@ test_collections_missing() {
     check "only Up next and the user shelf" [ "$(sql "select Name from Shelf order by 1" | tr '\n' ' ')" = "Other Up next " ]
     check "no last id file" [ ! -e "$R/$LAST_FILE" ]
     check "collections_last 0" [ "$(status collections_last)" = 0 ]
+    check "missing file logged as such" grep -q 'no collections file' "$R"/mnt/onboard/.adds/tesseract/logs/*.log
+    check "no curl error in the log (PAT-274)" sh -c "! grep -q 'curl:' $R/mnt/onboard/.adds/tesseract/logs/*.log"
+}
+
+# a 409 that is not path/not_found is an error, not a missing file
+test_collections_other_409() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    mkdir "$D/files/sync/collections.txt"
+    run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "error logged with its summary" grep -q 'collections download failed: HTTP 409 path/not_file/' "$R"/mnt/onboard/.adds/tesseract/logs/*.log
+    check "not logged as missing" sh -c "! grep -q 'no collections file' $R/mnt/onboard/.adds/tesseract/logs/*.log"
+    check "only Up next and the user shelf" [ "$(sql "select Name from Shelf order by 1" | tr '\n' ' ')" = "Other Up next " ]
 }
 
 test_collections_add() {
