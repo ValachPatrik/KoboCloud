@@ -754,8 +754,10 @@ test_udev_rules() {
     check "KoboCloud rule emptied" [ ! -s "$REPO/src/etc/udev/rules.d/97-kobocloud.rules" ]
     check "Wi-Fi rule" grep -q '^KERNEL=="wlan\*", ACTION=="add", RUN+="/usr/local/tesseract/udev_wifi.sh"$' "$REPO/src/etc/udev/rules.d/98-tesseract.rules"
     check "USB rule" grep -q 'RUN+="/usr/local/tesseract/udev_usb.sh"$' "$REPO/src/etc/udev/rules.d/98-tesseract.rules"
-    check "NickelMenu items" [ "$(cat "$REPO/src/mnt/onboard/.adds/nm/tesseract")" = "menu_item:main:Tesseract: sync now:cmd_spawn:quiet:/bin/sh /usr/local/tesseract/sync.sh
-menu_item:main:Tesseract: flush:cmd_spawn:quiet:sync" ]
+    # NickelMenu splits a line at each colon, so a colon in a label moves the action to the next field
+    check "NickelMenu action in field 4 of each item" [ "$(cut -d: -f1,2,4 "$REPO/src/mnt/onboard/.adds/nm/tesseract" | sort -u)" = "menu_item:main:cmd_spawn" ]
+    check "NickelMenu items" [ "$(cat "$REPO/src/mnt/onboard/.adds/nm/tesseract")" = "menu_item:main:Tesseract sync now:cmd_spawn:quiet:/bin/sh /usr/local/tesseract/sync.sh
+menu_item:main:Tesseract flush:cmd_spawn:quiet:sync" ]
 }
 
 test_drop_cap_per_manifest() {

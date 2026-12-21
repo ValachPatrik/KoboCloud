@@ -1,2 +1,2 @@
-menu_item:main:Tesseract: sync now:cmd_spawn:quiet:/bin/sh /usr/local/tesseract/sync.sh
-menu_item:main:Tesseract: flush:cmd_spawn:quiet:sync
+menu_item:main:Tesseract sync now:cmd_spawn:quiet:/bin/sh /usr/local/tesseract/sync.sh
+menu_item:main:Tesseract flush:cmd_spawn:quiet:sync
