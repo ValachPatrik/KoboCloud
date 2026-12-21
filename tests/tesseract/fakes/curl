@@ -1,7 +1,8 @@
 #!/bin/sh
 # Fake of the bundled curl for the Dropbox calls of sync.sh.
 # State in $FAKE_DBX: files/<path>, ids/<id without "id:">, token, refresh, appkey.
-# Switches in $FAKE_DBX: fail_upload, hang_download.
+# Switches in $FAKE_DBX: fail_upload, hang_download, curl_rc_<id> (this download exits with the code in the file),
+# drop_at_<id> (the network goes away at this download: every later call and ping fails too).
 FIX=$FAKE_DBX/fixtures
 printf '%s\n' "$*" >> "$FAKE_DBX/argv.log"
 echo $$ > "$FAKE_DBX/curl.pid"
@@ -38,6 +39,12 @@ apipath() {
     printf '%s\n' "$arg" | sed -n 's/.*"path": *"\([^"]*\)".*/\1/p'
 }
 
+net_fail() { # net_fail <code>: curl fails without an HTTP answer
+    echo "curl: ($1) network failure" >&2
+    exit "$1"
+}
+
+[ -e "$FAKE_DBX/net_down" ] && net_fail "$(cat "$FAKE_DBX/net_down")"
 case $url in
     https://api.dropbox.com/oauth2/token)
         case $data in @*) body=$(cat "${data#@}") ;; *) http_fail 400 ;; esac
@@ -48,6 +55,10 @@ case $url in
         [ "$auth" = "Authorization: Bearer $(cat "$FAKE_DBX/token")" ] || http_fail 401
         [ -e "$FAKE_DBX/hang_download" ] && sleep 30
         p=$(apipath)
+        case $p in id:*)
+            [ -e "$FAKE_DBX/drop_at_${p#id:}" ] && cp "$FAKE_DBX/drop_at_${p#id:}" "$FAKE_DBX/net_down" && net_fail "$(cat "$FAKE_DBX/net_down")"
+            [ -e "$FAKE_DBX/curl_rc_${p#id:}" ] && net_fail "$(cat "$FAKE_DBX/curl_rc_${p#id:}")" ;;
+        esac
         case $p in
             id:*) src=$FAKE_DBX/ids/${p#id:} ;;
             /*) src=$FAKE_DBX/files$p ;;

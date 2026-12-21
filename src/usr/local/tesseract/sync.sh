@@ -477,11 +477,21 @@ vacuum;" </dev/null >>"$LOG" 2>&1; then
     flush
 }
 
-download_book() { # download_book <id> <size> <hash> <name>
+network_lost() { # network_lost <curl exit code>: true for no DNS or no connection, or when the ping fails too
+    [ "$1" = 6 ] || [ "$1" = 7 ] || ! ping -c 1 -w 3 aws.amazon.com >/dev/null 2>&1
+}
+
+download_book() { # download_book <id> <size> <hash> <name>: 0 done, 2 network lost, 1 other failure
     part=$DLTMP/$4.part
     guard
-    if ! dbx_download "$1" "$part"; then
+    dbx_download "$1" "$part"
+    rc=$?
+    if [ $rc != 0 ]; then
         rm -f "$part"
+        if network_lost $rc; then
+            fail download_failed "book download, network lost (curl $rc): downloads stopped"
+            return 2
+        fi
         fail download_failed "book download"
         return 1
     fi
@@ -521,7 +531,11 @@ sync_books() {
                 continue
             fi
         fi
-        download_book "$id" "$size" "$hash" "$name" && state_set "$id" "$hash" "$name"
+        download_book "$id" "$size" "$hash" "$name"
+        case $? in
+            0) state_set "$id" "$hash" "$name" ;;
+            2) break ;;
+        esac
     done < "$WORK/manifest.body"
     save_state
 }
