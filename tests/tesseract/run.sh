@@ -663,6 +663,41 @@ test_rescan() {
     check "no qndb: logged" grep -q 'qndb not found' "$R"/mnt/onboard/.adds/tesseract/logs/*.log
 }
 
+test_toast_done() {
+    book id:aaa1 first-book.epub 100; manifest; upnext
+    run_sync
+    check "start and result toast" [ "$(cat "$D/toast.log" 2>/dev/null)" = "-m mwcToast 3000 sync started
+-m mwcToast 5000 sync done: ok" ]
+}
+
+test_toast_failed() {
+    upnext
+    run_sync
+    check "result is manifest_missing" [ "$(status result)" = manifest_missing ]
+    check "failed toast" [ "$(sed -n 2p "$D/toast.log" 2>/dev/null)" = "-m mwcToast 5000 sync failed: manifest_missing" ]
+}
+
+test_toast_early_exit() {
+    printf 'DROPBOX_APP_KEY=\n' > "$R/mnt/onboard/.adds/tesseract/config"
+    manifest; upnext
+    run_sync
+    check "failed toast after an exit before the status" [ "$(sed -n 2p "$D/toast.log" 2>/dev/null)" = "-m mwcToast 5000 sync failed: token_failed" ]
+}
+
+test_toast_usb() {
+    echo "/dev/mmcblk0p3 /mnt/onboard vfat ro 0 0" > "$R/proc/mounts"
+    run_sync
+    check "no toast while USB storage is active" [ ! -e "$D/toast.log" ]
+}
+
+test_toast_no_qndb() {
+    rm "$R/usr/bin/qndb"
+    manifest; upnext
+    run_sync
+    check "no qndb: run goes on" [ "$(status result)" = ok ]
+    check "no qndb: logged" grep -q 'qndb not found: no toast' "$R"/mnt/onboard/.adds/tesseract/logs/*.log
+}
+
 test_logs_kept() {
     manifest; upnext
     for i in 1 2 3 4 5 6 7; do run_sync; sleep 1; done

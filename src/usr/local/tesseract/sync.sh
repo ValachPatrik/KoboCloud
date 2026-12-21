@@ -128,6 +128,9 @@ take_lock() { # a lock is stale only when its PID is not a live run of this scri
 
 cleanup() {
     [ -n "$WATCHER" ] && kill "$WATCHER" 2>/dev/null
+    if [ "$TOASTED" = 1 ]; then
+        if [ "$RESULT" = ok ]; then toast 5000 "sync done: ok"; else toast 5000 "sync failed: $RESULT"; fi
+    fi
     rm -rf "$WORK"
     [ "$OWN_LOCK" = 1 ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = $$ ] && rm -rf "$LOCK"
 }
@@ -725,6 +728,10 @@ rescan() {
     fi
 }
 
+toast() { # toast <ms> <text>; the log may be gone at exit, so the output goes nowhere
+    [ -x "$QNDB" ] && "$QNDB" -m mwcToast "$1" "$2" </dev/null >/dev/null 2>&1
+}
+
 upload_status() {
     {
         echo "tesseract-status 2"
@@ -772,8 +779,14 @@ if ! onboard_rw; then
     log "/mnt/onboard is not mounted read-write: exit"
     exit 0
 fi
+if [ -x "$QNDB" ]; then
+    toast 3000 "sync started"
+    TOASTED=1
+else
+    log "qndb not found: no toast"
+fi
 start_watcher
-mkdir "$WORK" || exit 1
+mkdir "$WORK" || { RESULT=work_dir_failed; exit 1; }
 load_collection_ids
 
 # 3. network
@@ -782,6 +795,7 @@ until ping -c 1 -w 3 aws.amazon.com >/dev/null 2>&1; do
     i=$((i + 1))
     if [ $i -gt 60 ]; then
         log "no network: exit"
+        RESULT=no_network
         exit 1
     fi
     sleep 1
@@ -794,9 +808,10 @@ if [ ! -f "$CONFIG" ]; then
     cp "$PKG/config.tmpl" "$CONFIG"
     flush
     log "config template written: fill in the Dropbox keys"
+    RESULT=config_missing
     exit 0
 fi
-get_token || exit 1
+get_token || { RESULT=token_failed; exit 1; }
 
 # 5. manifest and up next
 if dbx_download /sync/manifest.txt "$WORK/manifest.txt"; then

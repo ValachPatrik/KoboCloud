@@ -1,2 +1,3 @@
 #!/bin/sh
+if [ "$2" = mwcToast ]; then echo "$*" >> "$FAKE_DBX/toast.log"; exit 0; fi
 echo "$*" >> "$FAKE_DBX/qndb.log"
