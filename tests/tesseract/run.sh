@@ -195,6 +195,43 @@ test_download_size_refused() {
     check "short book not in place" [ ! -e "$R/mnt/onboard/tesseract/first-book.epub" ]
 }
 
+test_network_lost_stops_downloads() {
+    for c in 6 7 28; do
+        setup "network_lost_$c"
+        book id:aaa1 first-book.epub 100
+        book id:bbb2 second-book.epub 100
+        book id:ccc3 third-book.epub 100
+        book id:ddd4 fourth-book.epub 100
+        manifest; upnext
+        echo $c > "$D/drop_at_bbb2"
+        run_sync
+        log=$(cat "$R"/mnt/onboard/.adds/tesseract/logs/*.log)
+        check "curl $c: no download after the first failure" [ "$(downloads)" = 2 ]
+        check "curl $c: one log line" [ "$(echo "$log" | grep -c 'result download_failed: book download, network lost (curl '$c'): downloads stopped$')" = 1 ]
+        check "curl $c: one result line" [ "$(echo "$log" | grep -c 'result download_failed')" = 1 ]
+        check "curl $c: run ended with its result" sh -c "echo '$log' | grep -q 'done: download_failed$'"
+        check "curl $c: first book in the state" grep -q first-book.epub "$R/mnt/onboard/.adds/tesseract/state"
+        check "curl $c: tmp folder empty" [ -z "$(ls -A "$R/mnt/onboard/.adds/tesseract/tmp")" ]
+        check "curl $c: lock released" [ ! -e "$R/tmp/tesseract.lock" ]
+        rm "$D/drop_at_bbb2" "$D/net_down"
+        sleep 1; run_sync
+        check "curl $c: next run downloads the rest" [ "$(status result) $(status downloaded)" = "ok 3" ]
+    done
+}
+
+test_one_bad_download_goes_on() {
+    for c in 22 28; do
+        setup "one_bad_download_$c"
+        book id:aaa1 first-book.epub 100
+        book id:bbb2 second-book.epub 100
+        manifest; upnext
+        echo $c > "$D/curl_rc_aaa1"
+        run_sync
+        check "curl $c with a network: result download_failed" [ "$(status result)" = download_failed ]
+        check "curl $c with a network: the next book is downloaded" [ -f "$R/mnt/onboard/tesseract/second-book.epub" ]
+    done
+}
+
 manifest_refused_case() { # <description> : the manifest in place must be refused
     local_book id:old1 old-book.epub
     sql "insert into content values('file:///mnt/onboard/tesseract/x.epub','6','x',0,0)"
