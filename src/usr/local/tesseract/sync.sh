@@ -19,6 +19,7 @@ DB=$ONBOARD/.kobo/KoboReader.sqlite
 PKG=$ROOT/usr/local/tesseract
 SQLITE=$PKG/sqlite3
 CURL_BIN=$ROOT/usr/local/kobocloud/curl
+CURL_FAIL=--fail
 CA=$ROOT/usr/local/kobocloud/ca-bundle.crt
 QNDB=$ROOT/usr/bin/qndb
 MOUNTS=$ROOT/proc/mounts
@@ -167,8 +168,8 @@ start_watcher() {
 
 # --- Dropbox -------------------------------------------------------------------
 
-run_curl() { # runs in the background, so a stop signal can end it at once
-    "$CURL_BIN" --silent --show-error --fail --max-time 600 --cacert "$CA" "$@" </dev/null 2>>"$LOG" &
+run_curl() { # runs in the background, so a stop signal can end it at once; CURL_FAIL= keeps HTTP error bodies
+    "$CURL_BIN" --silent --show-error $CURL_FAIL --max-time 600 --cacert "$CA" "$@" </dev/null 2>>"$LOG" &
     CURL_PID=$!
     wait "$CURL_PID"
     rc=$?
@@ -209,6 +210,21 @@ get_token() {
 
 dbx_download() { # dbx_download <file id or path> <output file>
     run_curl -X POST -H "@$WORK/auth" -H "Dropbox-API-Arg: {\"path\": \"$1\"}" -o "$2" "$CONTENT_URL/download"
+}
+
+dbx_try_download() { # dbx_try_download <path> <output file> <label>: 0 done, 2 path/not_found, 1 other failure (logged)
+    CURL_FAIL=
+    run_curl -X POST -H "@$WORK/auth" -H "Dropbox-API-Arg: {\"path\": \"$1\"}" -o "$2" -w '%{http_code}' \
+        "$CONTENT_URL/download" > "$WORK/http_code"
+    rc=$?
+    CURL_FAIL=--fail
+    code=$(tr -cd '0-9' < "$WORK/http_code" 2>/dev/null)
+    [ "$rc" = 0 ] && [ "$code" = 200 ] && return 0
+    summary=$(sed -n 's/.*"error_summary": *"\([a-z_/.]*\)".*/\1/p' "$2" 2>/dev/null | head -n 1)
+    rm -f "$2"
+    [ "$rc" = 0 ] && [ "$code" = 409 ] && [ "$summary" = path/not_found/ ] && return 2
+    log "$3 download failed: HTTP ${code:-none} ${summary:--}"
+    return 1
 }
 
 dbx_upload() { # dbx_upload <path> <file> <add|overwrite>
@@ -795,11 +811,12 @@ if [ "$MANIFEST_OK" = 1 ]; then
         fail upnext_missing "up next download"
     fi
     # the Pi writes this file only once it knows the categories: no file is no failure
-    if dbx_download /sync/collections.txt "$WORK/collections.txt"; then
-        check_collections
-    else
-        log "no collections file: category shelves skipped"
-    fi
+    dbx_try_download /sync/collections.txt "$WORK/collections.txt" collections
+    case $? in
+        0) check_collections ;;
+        2) log "no collections file: category shelves skipped" ;;
+        *) log "category shelves skipped" ;;
+    esac
 fi
 
 # 6. database copy

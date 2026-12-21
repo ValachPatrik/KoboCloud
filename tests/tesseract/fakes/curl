@@ -6,10 +6,12 @@ FIX=$FAKE_DBX/fixtures
 printf '%s\n' "$*" >> "$FAKE_DBX/argv.log"
 echo $$ > "$FAKE_DBX/curl.pid"
 
-out=; data=; url=; auth=; arg=
+out=; data=; url=; auth=; arg=; fail=; wout=
 while [ $# -gt 0 ]; do
     case $1 in
         -o) out=$2; shift ;;
+        -w|--write-out) wout=$2; shift ;;
+        --fail) fail=1 ;;
         -d|--data|--data-binary) data=$2; shift ;;
         -H|--header)
             case $2 in
@@ -23,7 +25,12 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-http_fail() {
+http_fail() { # http_fail <code> [fixture body]: real curl without --fail writes the body and exits 0
+    if [ -z "$fail" ] && [ -n "$2" ]; then
+        cat "$FIX/$2" > "$out"
+        [ "$wout" = "%{http_code}" ] && printf '%s' "$1"
+        exit 0
+    fi
     echo "curl: (22) The requested URL returned error: $1" >&2
     exit 22
 }
@@ -46,8 +53,10 @@ case $url in
             /*) src=$FAKE_DBX/files$p ;;
             *) http_fail 400 ;;
         esac
-        [ -f "$src" ] || http_fail 409
+        [ -d "$src" ] && http_fail 409 download_409_not_file.json
+        [ -f "$src" ] || http_fail 409 download_409_not_found.json
         cat "$src" > "$out"
+        [ "$wout" = "%{http_code}" ] && printf 200
         ;;
     https://content.dropboxapi.com/2/files/upload)
         [ "$auth" = "Authorization: Bearer $(cat "$FAKE_DBX/token")" ] || http_fail 401
