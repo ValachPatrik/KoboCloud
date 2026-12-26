@@ -620,7 +620,8 @@ collections_plan() { # SQL of each change above the last id goes to $WORK/collec
         sn=$(sqlq "$name")
         qa=$(sqlq "$arg")
         # the live user shelf of the name in any case, as Nickel shows it; the exact name first
-        sid="(select Id from Shelf where lower(Name) = lower('$sn') and _IsDeleted = 'false' and Type = 'UserTag' order by Name = '$sn' desc, Id limit 1)"
+        # a shelf made on the Kobo has Type NULL; `other` does not match it, because NULL <> 'UserTag' is not true
+        sid="(select Id from Shelf where lower(Name) = lower('$sn') and _IsDeleted = 'false' and coalesce(Type, 'UserTag') = 'UserTag' order by Name = '$sn' desc, Id limit 1)"
         sname="(select Name from Shelf where Id = $sid)"
         go="not exists (select 1 from temp.skip where id = '$qi')"
         other="exists (select 1 from Shelf where lower(Name) = lower('$sn') and _IsDeleted = 'false' and Type <> 'UserTag')"
@@ -658,18 +659,24 @@ update Shelf set LastModified = '$t' where Id = $sid
 update ShelfContent set _IsDeleted = 'true', DateModified = '$t'
   where ShelfName = $sname and ContentId = '$cid' and _IsDeleted = 'false';" ;;
             rename)
+                # two live shelves of one exact name share their rows: a rename of one would empty the other
+                # Nickel uses the name as the Id of its own shelves; a row that has that Id keeps it
                 # rows of a deleted shelf of the new name can hold a ContentId: reuse them, the key is (ShelfName, ContentId)
                 moved="ShelfName = $sname and ShelfName <> '$qa'"
                 echo "insert or ignore into temp.skip select '$qi' where $sid is null and $other;
 insert or ignore into temp.skip select '$qi' where $sid is not null
   and exists (select 1 from Shelf where lower(Name) = lower('$qa') and lower(Name) <> lower('$sn') and _IsDeleted = 'false');
+insert or ignore into temp.skip select '$qi' where $sname <> '$qa'
+  and exists (select 1 from Shelf where Name = $sname and Id <> $sid and _IsDeleted = 'false');
 update ShelfContent set _IsDeleted = 'false', DateModified = '$t' where ShelfName = '$qa' and _IsDeleted <> 'false'
   and ContentId in (select ContentId from ShelfContent where $moved and _IsDeleted = 'false') and $go;
 update ShelfContent set _IsDeleted = 'true', DateModified = '$t' where $moved and _IsDeleted = 'false'
   and ContentId in (select ContentId from ShelfContent where ShelfName = '$qa') and $go;
 update ShelfContent set ShelfName = '$qa', DateModified = '$t' where $moved
   and ContentId not in (select ContentId from ShelfContent where ShelfName = '$qa') and $go;
-update Shelf set Name = '$qa', InternalName = '$qa', LastModified = '$t' where Id = $sid and Name <> '$qa' and $go;" ;;
+update Shelf set Name = '$qa', InternalName = '$qa', LastModified = '$t',
+  Id = case when Id = Name and not exists (select 1 from Shelf where Id = '$qa') then '$qa' else Id end
+  where Id = $sid and Name <> '$qa' and $go;" ;;
             delete)
                 # rows stay when another live shelf has the exact name
                 echo "insert or ignore into temp.skip select '$qi' where $sid is null and $other;
