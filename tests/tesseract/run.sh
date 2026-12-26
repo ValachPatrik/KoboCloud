@@ -951,6 +951,100 @@ test_collections_delete() {
     check "add after delete: book on it" [ "$(live_books Business)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
 }
 
+user_shelf() { # user_shelf <name> <ContentId file name>: a shelf made on the Kobo, with the values of a real one
+    sql "insert into Shelf values('2026-12-26T21:54:23Z','$1','$1','2026-12-26T21:54:23Z','$1',NULL,'false','true','false')"
+    sql "insert into ShelfContent values('$1','file:///mnt/onboard/tesseract/$2','2026-12-26T21:54:23Z','false','false')"
+}
+user_row() { sql "select Id || '|' || InternalName || '|' || Name || '|' || quote(Type) || '|' || _IsDeleted from Shelf where Id <> 'other-shelf' and Name <> 'Up next' order by Id"; }
+
+test_collections_user_shelf_add_remove() {
+    book id:aaa1 first-book.epub 100
+    book id:bbb2 second-book.epub 100
+    manifest; upnext first-book.epub
+    user_shelf 'Test shelf' first-book.epub
+    collections "$(ch 1 add 'test shelf' second-book.epub)"
+    run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "add: no second shelf, Type stays NULL" [ "$(user_row)" = "Test shelf|Test shelf|Test shelf|NULL|false" ]
+    check "add: both books" [ "$(live_books 'Test shelf')" = "file:///mnt/onboard/tesseract/first-book.epub file:///mnt/onboard/tesseract/second-book.epub " ]
+    check "add: shelf LastModified set" [ "$(modified 'Test shelf')" != 2026-12-26T21:54:23Z ]
+    collections "$(ch 2 remove 'Test shelf' first-book.epub)"
+    sleep 1; run_sync
+    check "remove: one book left" [ "$(live_books 'Test shelf')" = "file:///mnt/onboard/tesseract/second-book.epub " ]
+    check "no skip" [ "$(status collections_skipped)" = - ]
+}
+
+test_collections_user_shelf_rename() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    user_shelf 'Test shelf' first-book.epub
+    collections "$(ch 1 rename 'Test shelf' 'Test shelf two')"
+    run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "renamed, the Id is the new name" [ "$(user_row)" = "Test shelf two|Test shelf two|Test shelf two|NULL|false" ]
+    check "rows moved" [ "$(live_books 'Test shelf two')$(live_books 'Test shelf')" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+}
+
+deleted_user_shelf() { # the row that the Kobo keeps after a delete on the device; it removes the ShelfContent rows
+    sql "insert into Shelf values('2026-12-26T21:54:23Z','Test shelf two','Test shelf two','2026-12-26T22:08:30.318','Test shelf two',NULL,'true','true','false')"
+}
+
+test_collections_user_shelf_rename_to_a_used_id() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    user_shelf Travel first-book.epub
+    deleted_user_shelf
+    collections "$(ch 1 rename Travel 'Test shelf two')"
+    run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "renamed with the old Id; the deleted row stays" [ "$(user_row)" = "Test shelf two|Test shelf two|Test shelf two|NULL|true
+Travel|Test shelf two|Test shelf two|NULL|false" ]
+    check "the book is on the shelf" [ "$(live_books 'Test shelf two')" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+    check "no skip" [ "$(status collections_skipped)" = - ]
+}
+
+test_collections_user_shelf_add_after_delete() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    deleted_user_shelf
+    collections "$(ch 1 add 'Test shelf two' first-book.epub)"
+    run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "one live shelf of the name" [ "$(sql "select Id || ' ' || Type from Shelf where Name='Test shelf two' and _IsDeleted='false'")" = "$(shelf_uuid 'Test shelf two') UserTag" ]
+    check "the deleted row stays" [ "$(sql "select _IsDeleted from Shelf where Id='Test shelf two'")" = true ]
+    check "the book is on the shelf" [ "$(live_books 'Test shelf two')" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+    collections "$(ch 2 rename 'Test shelf two' Work)"
+    sleep 1; run_sync
+    check "rename beside the deleted row: no skip" [ "$(status collections_skipped)" = - ]
+    check "rename beside the deleted row: book moved" [ "$(live_books Work)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+}
+
+test_collections_user_shelf_delete() {
+    book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
+    user_shelf 'Test shelf' first-book.epub
+    collections "$(ch 1 delete 'Test shelf' -)"
+    run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "shelf marked deleted" [ "$(user_row)" = "Test shelf|Test shelf|Test shelf|NULL|true" ]
+    check "no live rows" [ -z "$(live_books 'Test shelf')" ]
+}
+
+test_collections_two_shelves_of_one_name() {
+    book id:aaa1 first-book.epub 100
+    book id:bbb2 second-book.epub 100
+    manifest; upnext first-book.epub
+    user_shelf Travel first-book.epub
+    sql "insert into Shelf values('2026-01-01T00:00:00Z','device-travel','Travel','2026-01-01T00:00:00Z','Travel','UserTag','false','true','false')"
+    both="file:///mnt/onboard/tesseract/first-book.epub file:///mnt/onboard/tesseract/second-book.epub "
+    collections "$(ch 1 add Travel second-book.epub)" "$(ch 2 rename Travel Work)" "$(ch 3 rename Travel Travel)"
+    run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "rename skipped, a rename to the same name is not" [ "$(status collections_skipped)" = 2 ]
+    check "both shelves keep their name" [ "$(sql "select count(*) from Shelf where Name='Travel' and _IsDeleted='false'")" = 2 ]
+    check "both books stay" [ "$(live_books Travel)" = "$both" ]
+    collections "$(ch 4 delete Travel -)"
+    sleep 1; run_sync
+    check "delete: one shelf stays" [ "$(sql "select count(*) from Shelf where Name='Travel' and _IsDeleted='false'")" = 1 ]
+    check "delete: its books stay" [ "$(live_books Travel)" = "$both" ]
+}
+
 test_collections_add_after_rename() {
     book id:aaa1 first-book.epub 100; manifest; upnext first-book.epub
     collections "$(ch 1 add Business first-book.epub)" "$(ch 2 rename Business Work)" "$(ch 3 add Business first-book.epub)"
