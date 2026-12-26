@@ -660,7 +660,7 @@ update ShelfContent set _IsDeleted = 'true', DateModified = '$t'
   where ShelfName = $sname and ContentId = '$cid' and _IsDeleted = 'false';" ;;
             rename)
                 # two live shelves of one exact name share their rows: a rename of one would empty the other
-                # Nickel uses the name as the Id of its own shelves; a row that has that Id keeps it
+                # a shelf made on the Kobo also takes the new name as its Id, but not an Id that a row has
                 # rows of a deleted shelf of the new name can hold a ContentId: reuse them, the key is (ShelfName, ContentId)
                 moved="ShelfName = $sname and ShelfName <> '$qa'"
                 echo "insert or ignore into temp.skip select '$qi' where $sid is null and $other;

@@ -1010,6 +1010,10 @@ test_collections_user_shelf_add_after_delete() {
     check "one live shelf of the name" [ "$(sql "select Id || ' ' || Type from Shelf where Name='Test shelf two' and _IsDeleted='false'")" = "$(shelf_uuid 'Test shelf two') UserTag" ]
     check "the deleted row stays" [ "$(sql "select _IsDeleted from Shelf where Id='Test shelf two'")" = true ]
     check "the book is on the shelf" [ "$(live_books 'Test shelf two')" = "file:///mnt/onboard/tesseract/first-book.epub " ]
+    collections "$(ch 2 rename 'Test shelf two' Work)"
+    sleep 1; run_sync
+    check "rename beside the deleted row: no skip" [ "$(status collections_skipped)" = - ]
+    check "rename beside the deleted row: book moved" [ "$(live_books Work)" = "file:///mnt/onboard/tesseract/first-book.epub " ]
 }
 
 test_collections_user_shelf_delete() {
