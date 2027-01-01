@@ -1,3 +1,15 @@
 #!/bin/sh
+# ndbCurrentView answers the first line of $FAKE_DBX/view and drops it while more lines follow; no file is the home page.
+# The line ERROR is an exit 1 with a text on stderr, as qndb does when Nickel does not answer.
 if [ "$2" = mwcToast ]; then echo "$*" >> "$FAKE_DBX/toast.log"; exit 0; fi
+if [ "$2" = ndbCurrentView ]; then
+    v=HomePageView
+    if [ -f "$FAKE_DBX/view" ]; then
+        v=$(head -n 1 "$FAKE_DBX/view")
+        if [ "$(grep -c '' "$FAKE_DBX/view")" -gt 1 ]; then sed 1d "$FAKE_DBX/view" > "$FAKE_DBX/view.new"; mv "$FAKE_DBX/view.new" "$FAKE_DBX/view"; fi
+    fi
+    [ "$v" = ERROR ] && { echo 'failed with:  "method failed"' >&2; exit 1; }
+    echo "$v"
+    exit 0
+fi
 echo "$*" >> "$FAKE_DBX/qndb.log"
