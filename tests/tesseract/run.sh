@@ -433,6 +433,39 @@ test_battery_event_no_signal() { # PAT-274: a charging Kobo sends these about ev
     kill $other 2>/dev/null
 }
 
+test_charger_repeat_event_no_signal() { # PAT-302: a charging Kobo repeats online=1 of the charger about every 30 s
+    ac() { # ac <online> [supply name]
+        TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_NAME=${2:-bd71827_ac} POWER_SUPPLY_ONLINE=$1 \
+            $TEST_SH "$USB_SH"
+    }
+    terms() { grep -c ' term ' "$R/tmp/tesseract-udev.log"; }
+    run_as_sync() {
+        sleep 30 &
+        other=$!
+        mkdir -p "$R/tmp/tesseract.lock" "$R/proc/$other"
+        echo $other > "$R/tmp/tesseract.lock/pid"
+        printf 'sh\000/usr/local/tesseract/sync.sh\000' > "$R/proc/$other/cmdline"
+    }
+    ac 0; ac 1
+    run_as_sync
+    ac 1; ac ''; ac 1
+    check "charger that stays online: no signal" [ "$(terms)" = 0 ]
+    check "the sync goes on" kill -0 $other
+    ac 0
+    check "unplug: no signal" [ "$(terms)" = 0 ]
+    ac 1
+    check "a new plug stops the sync" [ "$(terms)" = 1 ]
+    run_as_sync
+    ac 1 usb
+    check "the first event of another supply stops the sync" [ "$(terms)" = 2 ]
+    run_as_sync
+    ac 0; ac 2
+    check "online=2: no signal" [ "$(terms)" = 2 ]
+    ac 1
+    check "online=2 does not hide the plug after it" [ "$(terms)" = 3 ]
+    kill $other 2>/dev/null
+}
+
 test_udev_log_fields() {
     TESSERACT_ROOT=$R FAKE_DBX=$D PATH=$T/bbgrep:$T/bin:$PATH POWER_SUPPLY_NAME='mc13892_bat' POWER_SUPPLY_ONLINE=1 \
         POWER_SUPPLY_STATUS='Not charging' POWER_SUPPLY_TYPE='Battery;x' DEVPATH=/devices/platform/bat $TEST_SH "$USB_SH"
