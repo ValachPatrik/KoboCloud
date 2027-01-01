@@ -67,7 +67,7 @@ setup() {
 
 make_db() {
     sqlite3 "$R/mnt/onboard/.kobo/KoboReader.sqlite" "
-create table content(ContentID TEXT NOT NULL, ContentType TEXT NOT NULL, Title TEXT, ReadStatus INT, ___PercentRead INTEGER, PRIMARY KEY(ContentID, ContentType));
+create table content(ContentID TEXT NOT NULL, ContentType TEXT NOT NULL, Title TEXT, ReadStatus INT, ___PercentRead INTEGER, Attribution TEXT, ChapterIDBookmarked TEXT, DateLastRead TEXT, PRIMARY KEY(ContentID, ContentType));
 create table user(UserID TEXT NOT NULL, UserKey TEXT NOT NULL, UserDisplayName TEXT, UserEmail TEXT, AuthToken TEXT, RefreshToken TEXT, PRIMARY KEY(UserID));
 create table Shelf(CreationDate TEXT, Id TEXT, InternalName TEXT, LastModified TEXT, Name TEXT, Type TEXT, _IsDeleted BOOL, _IsVisible BOOL, _IsSynced BOOL, PRIMARY KEY(Id));
 create table ShelfContent(ShelfName TEXT, ContentId TEXT, DateModified TEXT, _IsDeleted BOOL, _IsSynced BOOL, PRIMARY KEY(ShelfName, ContentId));
@@ -234,7 +234,7 @@ test_one_bad_download_goes_on() {
 
 manifest_refused_case() { # <description> : the manifest in place must be refused
     local_book id:old1 old-book.epub
-    sql "insert into content values('file:///mnt/onboard/tesseract/x.epub','6','x',0,0)"
+    sql "insert into content(ContentID,ContentType,Title,ReadStatus,___PercentRead) values('file:///mnt/onboard/tesseract/x.epub','6','x',0,0)"
     run_sync
     check "$1: result manifest_refused" [ "$(status result)" = manifest_refused ]
     check "$1: no book download" [ "$(downloads)" = 0 ]
@@ -513,8 +513,8 @@ test_started_book_kept() {
     book id:aaa1 started-book.epub 600
     book id:bbb2 fresh-book.epub 600
     manifest; upnext
-    sql "insert into content values('file:///mnt/onboard/tesseract/started-book.epub','6','s',1,12)"
-    sql "insert into content values('file:///mnt/onboard/tesseract/fresh-book.epub','6','f',0,0)"
+    sql "insert into content(ContentID,ContentType,Title,ReadStatus,___PercentRead) values('file:///mnt/onboard/tesseract/started-book.epub','6','s',1,12)"
+    sql "insert into content(ContentID,ContentType,Title,ReadStatus,___PercentRead) values('file:///mnt/onboard/tesseract/fresh-book.epub','6','f',0,0)"
     run_sync
     check "started book kept" cmp -s "$T/started.orig" "$R/mnt/onboard/tesseract/started-book.epub"
     check "kept_started 1" [ "$(status kept_started)" = 1 ]
@@ -539,7 +539,7 @@ test_lost_state() {
 
 test_db_copy() {
     book id:aaa1 first-book.epub 100; manifest; upnext
-    sql "insert into content values('file:///mnt/onboard/tesseract/z.epub','6','z',2,100)"
+    sql "insert into content(ContentID,ContentType,Title,ReadStatus,___PercentRead) values('file:///mnt/onboard/tesseract/z.epub','6','z',2,100)"
     run_sync
     check "one copy uploaded" [ "$(db_uploads)" = 1 ]
     f=$(ls "$D"/files/sync/db/*)
@@ -1378,9 +1378,397 @@ test_name_checked_after_read() {
     check "nothing outside the book folder" [ ! -e "$R/mnt/onboard/escape.epub" ]
 }
 
+WRITES_LAST=mnt/onboard/.adds/tesseract/writes.last
+WRITES_SKIP=mnt/onboard/.adds/tesseract/writes.skipped
+PENDING=mnt/onboard/.adds/tesseract/rescan.pending
+READ_AT=2026-12-28T01:38:54Z
+writes() { # writes <"id<TAB>op<TAB>name<TAB>last read<TAB>a<TAB>b"...>
+    { echo "tesseract-writes 1 $# $(now_iso)"; for n in "$@"; do echo "$n"; done; } > "$D/files/sync/kobo-writes.txt"
+}
+wr() { printf '%s\t%s\t%s\t%s\t%s\t%s' "$1" "$2" "$3" "$4" "$5" "$6"; } # wr <id> <op> <name> <last read> <a> <b>: one change line
+hex() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
+POINT='OEBPS/ch2.xhtml#point(/1/2/20/1:0)'
+read_book() { # read_book <id> <name>: a book on the Kobo that the user started
+    book "$1" "$2" 100; local_book "$1" "$2"
+    sql "insert into content values('file:///mnt/onboard/tesseract/$2','6','Old title',1,12,'Old author','OEBPS/ch1.xhtml#point(/1/2/2/1:0)','$READ_AT');
+insert into content(ContentID,ContentType,Title) values('file:///mnt/onboard/tesseract/$2#(0)','9','Old title');"
+}
+row() { sql "select ReadStatus,___PercentRead,quote(ChapterIDBookmarked),Title,quote(Attribution),DateLastRead from content where ContentID='file:///mnt/onboard/tesseract/$1' and ContentType='6'"; }
+OLD_ROW="1|12|'OEBPS/ch1.xhtml#point(/1/2/2/1:0)'|Old title|'Old author'|$READ_AT"
+reloads() { grep -c pfmRescanBooksFull "$D/qndb.log" 2>/dev/null; }
+synced_book() { # synced_book: one started book, and a first run, so the next run changes nothing by itself
+    read_book id:aaa1 a-book.epub; manifest; upnext; run_sync
+    rm -f "$D/qndb.log"; sleep 1
+}
+
+test_writes_position() {
+    synced_book
+    writes "$(wr 7 position a-book.epub $READ_AT "$(hex "$POINT")" 33)"
+    run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "position, percent and status 1, the rest unchanged" [ "$(row a-book.epub)" = "1|33|'$POINT'|Old title|'Old author'|$READ_AT" ]
+    check "percent is a number" [ "$(sql "select typeof(___PercentRead) || typeof(ReadStatus) from content where ___PercentRead=33")" = integerinteger ]
+    check "one reload" [ "$(reloads)" = 1 ]
+    check "last id" [ "$(status writes_last) $(cat "$R/$WRITES_LAST")" = "7 7" ]
+    check "no skip" [ "$(status writes_skipped)" = - ]
+    sql "update content set ___PercentRead=40"
+    run_sync
+    check "an id is applied once" [ "$(row a-book.epub | cut -d'|' -f2)" = 40 ]
+    check "no second reload" [ "$(reloads)" = 1 ]
+}
+
+test_writes_status() {
+    for s in 0 1 2; do
+        setup "writes_status_$s"
+        synced_book
+        writes "$(wr 1 status a-book.epub $READ_AT $s -)"
+        run_sync
+        case $s in
+            0) want="0|0|NULL" ;;
+            *) want="$s|12|'OEBPS/ch1.xhtml#point(/1/2/2/1:0)'" ;;
+        esac
+        check "status $s" [ "$(row a-book.epub)" = "$want|Old title|'Old author'|$READ_AT" ]
+    done
+}
+
+test_writes_title() {
+    synced_book
+    writes "$(wr 1 title a-book.epub $READ_AT "$(hex "Łem's \"Solaris\"; --")" "$(hex "O'Brien")")"
+    run_sync
+    check "title and author" [ "$(row a-book.epub | cut -d'|' -f4,5)" = "Łem's \"Solaris\"; --|'O''Brien'" ]
+    check "values are text" [ "$(sql "select distinct typeof(Title) from content where ContentType='6'")" = text ]
+    check "the chapter row keeps its title" [ "$(sql "select Title from content where ContentType='9'")" = "Old title" ]
+    writes "$(wr 2 title a-book.epub $READ_AT "$(hex New)" -)"
+    run_sync
+    check "no author" [ "$(row a-book.epub | cut -d'|' -f4,5)" = "New|NULL" ]
+}
+
+test_writes_two_lines_of_one_book() {
+    synced_book
+    writes "$(wr 1 position a-book.epub $READ_AT "$(hex "$POINT")" 90)" "$(wr 2 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "both applied in order" [ "$(row a-book.epub | cut -d'|' -f1-3)" = "2|90|'$POINT'" ]
+}
+
+test_writes_skipped() {
+    synced_book
+    sql "insert into content(ContentID,ContentType,Title,DateLastRead) values('file:///mnt/onboard/tesseract/no-file.epub','6','Gone',null)"
+    before=$(row a-book.epub)
+    writes "$(wr 1 status a-book.epub 2026-12-28T01:00:00Z 2 -)" "$(wr 2 status a-book.epub - 2 -)" \
+        "$(wr 3 status no-file.epub - 2 -)" "$(wr 4 title a-book.epub $READ_AT "$(hex New)" -)"
+    run_sync
+    check "result ok" [ "$(status result)" = ok ]
+    check "another last read time, and a file that is not on the Kobo: skipped" [ "$(status writes_skipped)" = 1,2,3 ]
+    check "the good line applied, the skipped ones not" [ "$(row a-book.epub | cut -d'|' -f1,4)" = "1|New" ]
+    check "the row without a file is unchanged" [ "$(sql "select quote(ReadStatus) from content where Title='Gone'")" = NULL ]
+    check "last id" [ "$(status writes_last)" = 4 ]
+    check "skips saved" [ "$(tr '\n' ' ' < "$R/$WRITES_SKIP")" = "1 2 3 " ]
+}
+
+test_writes_never_read() { # DateLastRead NULL and '' are both "-"
+    for v in null "''"; do
+        setup "writes_never_read_${#v}"
+        synced_book
+        sql "update content set DateLastRead=$v"
+        writes "$(wr 1 status a-book.epub - 2 -)"
+        run_sync
+        check "applied for DateLastRead $v" [ "$(status writes_skipped) $(row a-book.epub | cut -d'|' -f1)" = "- 2" ]
+    done
+}
+
+test_writes_book_open() {
+    for v in ReadingView FramedDragonPowerView ERROR '' SomeNewView HomePageViewOld; do
+        setup "writes_book_open_$v"
+        synced_book
+        echo "$v" > "$D/view"
+        writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+        upnext a-book.epub
+        run_sync
+        check "view '$v': result ok" [ "$(status result)" = ok ]
+        check "view '$v': nothing written" [ "$(row a-book.epub)" = "$OLD_ROW" ]
+        check "view '$v': no shelf change" [ -z "$(live_books 'Up next')" ]
+        check "view '$v': the change is not confirmed" [ "$(status writes_last)" = 0 ]
+        check "view '$v': no reload" [ "$(reloads)" = "" ]
+        rm "$D/view"
+        run_sync
+        check "view '$v': the next run writes" [ "$(row a-book.epub | cut -d'|' -f1)$(status writes_last)" = 21 ]
+        check "view '$v': the next run writes the shelf" [ -n "$(live_books 'Up next')" ]
+        check "view '$v': one reload" [ "$(reloads)" = 1 ]
+    done
+}
+
+test_writes_in_the_library() {
+    synced_book
+    echo DragonLibraryView > "$D/view"
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "written" [ "$(row a-book.epub | cut -d'|' -f1)$(status writes_last)" = 21 ]
+    check "one reload" [ "$(reloads)" = 1 ]
+}
+
+test_reload_waits_for_closed_book() {
+    synced_book
+    book id:bbb2 b-book.epub 100; manifest
+    echo ReadingView > "$D/view"
+    run_sync
+    check "downloaded" [ "$(status downloaded)" = 1 ]
+    check "no reload while a book is open" [ "$(reloads)" = "" ]
+    check "the reload is noted" [ -e "$R/$PENDING" ]
+    rm "$D/view"
+    run_sync
+    check "the next run reloads" [ "$(reloads)" = 1 ]
+    check "the note is gone" [ ! -e "$R/$PENDING" ]
+    run_sync
+    check "then no reload" [ "$(reloads)" = 1 ]
+}
+
+test_reload_after_book_opened_during_write() {
+    synced_book
+    printf 'HomePageView\nReadingView\n' > "$D/view"
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "written" [ "$(row a-book.epub | cut -d'|' -f1)" = 2 ]
+    check "no reload into the open book" [ "$(reloads)" = "" ]
+    check "the reload is noted" [ -e "$R/$PENDING" ]
+}
+
+test_writes_book_opened_during_plan() { # the plan of many lines takes seconds
+    synced_book
+    rm "$R/usr/bin/qndb"
+    { echo '#!/bin/sh'; echo "[ \"\$2\" = ndbCurrentView ] && ls '$R'/tmp/tesseract.work.*/writes.sql >> '$T/planned' 2>/dev/null"
+      echo "exec sh '$HERE/fakes/qndb' \"\$@\""; } > "$R/usr/bin/qndb"
+    chmod 755 "$R/usr/bin/qndb"
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "written" [ "$(status writes_last)" = 1 ]
+    check "the first look at the view comes after the plan" [ "$(grep -c writes.sql "$T/planned")" = "2" ]
+}
+
+reload_noted_case() { # <description>: a stop at the first flush after the change; then the next run reloads
+    check "$1: result usb_stopped" [ "$(status result)" = usb_stopped ]
+    check "$1: the reload is noted" [ -e "$R/$PENDING" ]
+}
+
+stop_at_flush() { # stop_at_flush <shell condition>: the mount goes read-only at the first flush at which the condition is true
+    rm "$T/bin/sync"
+    printf '#!/bin/sh\nif %s; then echo "/dev/mmcblk0p3 /mnt/onboard vfat ro 0 0" > "%s/proc/mounts"; fi\nexit 0\n' "$1" "$R" > "$T/bin/sync"
+    chmod 755 "$T/bin/sync"
+}
+
+test_reload_noted_before_the_change() {
+    synced_book
+    book id:bbb2 b-book.epub 100; manifest
+    stop_at_flush "[ -e '$R/mnt/onboard/tesseract/b-book.epub' ]"
+    run_sync
+    reload_noted_case "download"
+    setup reload_noted_delete
+    synced_book
+    MANIFEST_LINES=; manifest 1
+    stop_at_flush "[ ! -e '$R/mnt/onboard/tesseract/a-book.epub' ]"
+    run_sync
+    reload_noted_case "delete"
+    setup reload_noted_write
+    synced_book
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    stop_at_flush "[ -e '$R/$WRITES_LAST' ]"
+    run_sync
+    check "write: written" [ "$(row a-book.epub | cut -d'|' -f1)" = 2 ]
+    reload_noted_case "write"
+}
+
+test_no_reload_note_without_a_change() {
+    synced_book
+    writes "$(wr 1 status a-book.epub 2020-01-01T00:00:00Z 2 -)"
+    run_sync
+    check "only a skip: no reload and no note" [ "$(reloads)$(ls "$R/$PENDING" 2>/dev/null)" = "" ]
+}
+
+test_writes_only_the_book_row() {
+    synced_book
+    sql "insert into content(ContentID,ContentType,Title,ReadStatus,DateLastRead) values('file:///mnt/onboard/tesseract/a-book.epub','9','Other row',0,'$READ_AT')"
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "the row of another type is unchanged" [ "$(sql "select ReadStatus from content where Title='Other row'")" = 0 ]
+}
+
+test_writes_bad_last_id() {
+    synced_book
+    echo "9x" > "$R/$WRITES_LAST"
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "a bad last id counts as 0" [ "$(status writes_last)$(row a-book.epub | cut -d'|' -f1)" = 12 ]
+}
+
+test_writes_user_file() { # a file that the sync did not put there
+    synced_book
+    echo x > "$R/mnt/onboard/tesseract/own.epub"
+    sql "insert into content(ContentID,ContentType,Title,ReadStatus) values('file:///mnt/onboard/tesseract/own.epub','6','Own',0)"
+    writes "$(wr 1 status own.epub - 2 -)"
+    run_sync
+    check "skipped and unchanged" [ "$(status writes_skipped)$(sql "select ReadStatus from content where Title='Own'")" = 10 ]
+}
+
+test_reload_noted_when_stopped() {
+    book id:aaa1 a-book.epub 100; book id:bbb2 b-book.epub 100; manifest; upnext
+    echo 28 > "$D/drop_at_bbb2"
+    printf 'ReadingView\n' > "$D/view"
+    run_sync
+    rm "$D/net_down" "$D/drop_at_bbb2" "$D/view"
+    check "noted after the first download" [ -e "$R/$PENDING" ]
+}
+
+test_reload_failed_stays_noted() {
+    book id:aaa1 a-book.epub 100; manifest; upnext
+    sed 's/^echo.*qndb.log"$/exit 1/' "$HERE/fakes/qndb" > "$R/usr/bin/qndb"
+    run_sync
+    check "the reload is noted" [ -e "$R/$PENDING" ]
+}
+
+test_writes_keep_the_file() { # a position or a start that waits counts as started: the download must not replace the file
+    for c in "position $(hex "$POINT") 33 kept" "status 1 - kept" "status 2 - kept" "status 0 - replaced"; do
+        set -- $c
+        setup "writes_keep_$1_$2"
+        book id:aaa1 a-book.epub 100; local_book id:aaa1 a-book.epub
+        sql "insert into content(ContentID,ContentType,Title,ReadStatus,___PercentRead) values('file:///mnt/onboard/tesseract/a-book.epub','6','t',0,0)"
+        cp "$T/books/a-book.epub" "$T/old"
+        MANIFEST_LINES=; book id:aaa1 a-book.epub 200; manifest; upnext
+        writes "$(wr 1 "$1" a-book.epub - "$2" "$3")"
+        run_sync
+        if cmp -s "$T/old" "$R/mnt/onboard/tesseract/a-book.epub"; then got=kept; else got=replaced; fi
+        check "$1 $3: $4" [ "$got" = "$4" ]
+        check "$1 $3: applied" [ "$(status writes_last)$(status writes_skipped)" = 1- ]
+    done
+}
+
+test_writes_missing() {
+    synced_book
+    run_sync
+    check "no file is no failure" [ "$(status result) $(status writes_last)" = "ok 0" ]
+}
+
+test_writes_switch() {
+    synced_book
+    mkdir "$D/files/sync/kobo-writes.txt"
+    run_sync
+    check "another 409 is no failure, and logged" grep -q 'writes download failed: HTTP 409' "$R"/mnt/onboard/.adds/tesseract/logs/*.log
+}
+
+writes_refused_case() { # <description>
+    rm -f "$D/files/sync/status.txt"
+    run_sync
+    check "$1: refused" [ "$(status result)" = writes_refused ]
+    check "$1: nothing written" [ "$(row a-book.epub)" = "$OLD_ROW" ]
+    check "$1: last id 0" [ "$(status writes_last)" = 0 ]
+}
+
+test_writes_refused() {
+    synced_book
+    good=$(wr 1 status a-book.epub $READ_AT 2 -)
+    p=$(hex "$POINT")
+    long=$(printf 'a%.0s' $(seq 1 801)); far=$(printf 'a%.0s' $(seq 1 480))
+    writes "$good"; sed -i.b 's/^tesseract-writes 1 /tesseract-writes 2 /' "$D/files/sync/kobo-writes.txt"; writes_refused_case "another version"
+    writes "$good"; sed -i.b 's/^tesseract-writes 1 1/tesseract-writes 1 2/' "$D/files/sync/kobo-writes.txt"; writes_refused_case "line count"
+    writes "$good" "$good"; writes_refused_case "an id two times"
+    writes "$good"; printf '%s' "$(cat "$D/files/sync/kobo-writes.txt")" > "$T/cut"; cp "$T/cut" "$D/files/sync/kobo-writes.txt"; writes_refused_case "no line end"
+    for l in "$(wr 2 erase a-book.epub $READ_AT 2 -)" "$(wr 2 status ../a.epub $READ_AT 2 -)" "$(wr 2 status a-book.epub '' 2 -)" \
+        "$(wr 2 status a-book.epub "x'y" 2 -)" "$(wr 2 status a-book.epub $READ_AT 3 -)" "$(wr 2 status a-book.epub $READ_AT 2 1)" \
+        "$(wr 2 position a-book.epub $READ_AT "$p" 0)" "$(wr 2 position a-book.epub $READ_AT "$p" 101)" \
+        "$(wr 2 position a-book.pdf $READ_AT "$p" 5)" "$(wr 2 position a-book.kepub.epub $READ_AT "$p" 5)" \
+        "$(wr 2 position a-book.epub $READ_AT "$(hex 'ch1.xhtml')" 5)" "$(wr 2 position a-book.epub $READ_AT "$(hex 'c#d#point(/1/2:0)')" 5)" \
+        "$(wr 2 position a-book.epub $READ_AT "$(hex "$far$POINT")" 5)" \
+        "$(wr 2 title a-book.epub $READ_AT abc -)" "$(wr 2 title a-book.epub $READ_AT ZZ -)" "$(wr 2 title a-book.epub $READ_AT - -)" \
+        "$(wr 2 title a-book.epub $READ_AT 410a42 -)" "$(wr 2 title a-book.epub $READ_AT 41 7f)" "$(wr 2 title a-book.epub $READ_AT "$(hex "$long")" -)" \
+        "$(wr 2 title a-book.epub $READ_AT 41 "$(hex "$long")")"; do
+        writes "$good" "$l"; writes_refused_case "line $(printf '%.60s' "$l" | tr '\t' ' ')"
+    done
+}
+
+test_writes_limits_allowed() { # the longest values of check_writes in bot/kobo.py
+    synced_book
+    top=$(printf 'a%.0s' $(seq 1 800)); far=$(printf 'a%.0s' $(seq 1 466))
+    writes "$(wr 1 position a-book.epub $READ_AT "$(hex "$far$POINT")" 100)" "$(wr 2 title a-book.epub $READ_AT "$(hex "$top")" "$(hex "$top")")"
+    run_sync
+    check "position of 500 bytes, title and author of 800" [ "$(sql "select length(ChapterIDBookmarked) || ' ' || length(Title) || ' ' || length(Attribution) from content where ContentType='6'")" = "500 800 800" ]
+}
+
+test_writes_failed() {
+    synced_book
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)" "$(wr 2 title a-book.epub $READ_AT "$(hex New)" -)"
+    sql "create trigger stop_title before update of Title on content begin select raise(abort, 'stop'); end;"
+    run_sync
+    check "result writes_failed" [ "$(status result)" = writes_failed ]
+    check "one transaction: nothing written" [ "$(row a-book.epub)" = "$OLD_ROW" ]
+    check "not confirmed" [ "$(status writes_last)" = 0 ]
+    check "the error can come after the commit, so a reload" [ "$(reloads)" = 1 ]
+}
+
+test_writes_error_after_commit() {
+    synced_book
+    stop_fake_sqlite 'exit 1'
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "written, with an error" [ "$(row a-book.epub | cut -d'|' -f1) $(status result)" = "2 writes_failed" ]
+    check "the reload is done" [ "$(reloads)" = 1 ]
+}
+
+test_writes_book_opened_during_flush() {
+    synced_book
+    rm "$T/bin/sync"
+    printf '#!/bin/sh\nls "%s"/tmp/tesseract.work.*/writes.sql >/dev/null 2>&1 && echo ReadingView > "%s/view"\nexit 0\n' "$R" "$D" > "$T/bin/sync"
+    chmod 755 "$T/bin/sync"
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "nothing written to the open book" [ "$(row a-book.epub)$(status writes_last)" = "${OLD_ROW}0" ]
+    check "no note without a change" [ ! -e "$R/$PENDING" ]
+}
+
+test_old_reload_note_kept_by_a_skip() {
+    synced_book
+    : > "$R/$PENDING"
+    writes "$(wr 1 status a-book.epub 2020-01-01T00:00:00Z 2 -)"
+    run_sync
+    check "the reload of an earlier run is done" [ "$(reloads)" = 1 ]
+}
+
+test_reload_note_not_writable() {
+    synced_book
+    ln -s "$T/missing/file" "$R/$PENDING"
+    book id:bbb2 b-book.epub 100; manifest
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "the run goes on and reports it" [ "$(status result)$(status writes_last)" = reload_note_failed0 ]
+    check "no change that Nickel would not read" [ "$(row a-book.epub)$(status downloaded)" = "${OLD_ROW}0" ]
+    MANIFEST_LINES=; manifest 1
+    run_sync
+    check "no delete" [ "$(status deleted)" = 0 ]
+    rm "$R/$PENDING"
+    book id:bbb2 b-book.epub 100; manifest 1
+    run_sync
+    check "the next good run does the changes" [ "$(status downloaded) $(status deleted) $(reloads)" = "1 1 1" ]
+}
+
+test_writes_stop_signal_during_write() {
+    synced_book
+    writes "$(wr 3 status a-book.epub $READ_AT 2 -)"
+    stop_fake_sqlite 'kill -TERM $PPID'
+    run_sync
+    check "result usb_stopped" [ "$(status result)" = usb_stopped ]
+    check "the id of the written line is saved and in the status" [ "$(cat "$R/$WRITES_LAST") $(status writes_last)" = "3 3" ]
+    check "the reload is noted" [ -e "$R/$PENDING" ]
+}
+
+test_writes_ids_of_shelves_apart() {
+    synced_book
+    collections "$(ch 5 add Business a-book.epub)"
+    writes "$(wr 2 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "each file has its own last id" [ "$(status collections_last) $(status writes_last)" = "5 2" ]
+    check "both written" [ "$(row a-book.epub | cut -d'|' -f1) $(live_books Business)" = "2 file:///mnt/onboard/tesseract/a-book.epub " ]
+}
+
 # --- runner ------------------------------------------------------------------
 
-ALL=$(sed -n 's/^\(test_[a-z_0-9]*\)() {$/\1/p' "$0")
+ALL=$(sed -n 's/^\(test_[a-z_0-9]*\)() {.*$/\1/p' "$0")
 [ $# -gt 0 ] && ALL=$*
 for t in $ALL; do
     CASE_FAIL=0

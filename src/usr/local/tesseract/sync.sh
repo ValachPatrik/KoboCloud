@@ -9,8 +9,7 @@ BOOKS=$ONBOARD/tesseract
 HOME_DIR=$ONBOARD/.adds/tesseract
 CONFIG=$HOME_DIR/config
 STATE=$HOME_DIR/state
-COLL_LAST_FILE=$HOME_DIR/collections.last
-COLL_SKIP_FILE=$HOME_DIR/collections.skipped
+RELOAD_PENDING=$HOME_DIR/rescan.pending
 DBHASH=$HOME_DIR/db_hash
 DROPS=$HOME_DIR/drops
 DLTMP=$HOME_DIR/tmp
@@ -47,6 +46,16 @@ COUNT_RE='(0|[1-9][0-9]{0,5})'
 SIZE_RE='(0|[1-9][0-9]{0,9})'
 COLL_RE='[A-Za-z][A-Za-z &-]{0,40}'
 CID_RE='[1-9][0-9]{0,11}'
+LAST_READ_RE='[0-9TZ:.+-]{1,40}'
+PERCENT_RE='([1-9][0-9]?|100)'
+# hex of UTF-8 text without the control characters 00 to 1f and 7f
+HEX_RE='([2-689a-f][0-9a-f]|7[0-9a-e])+'
+# hex of <chapter path without #>#point(/1(/<n>)+:<offset>)
+POSITION_RE='([3-689a-f][0-9a-f]|2[0-24-9a-f]|7[0-9a-e])+23706f696e74282f31(2f3[1-9](3[0-9])*)+3a(3[0-9])+29'
+POSITION_MAX=500
+TITLE_MAX=800
+# the answers of ndbCurrentView that show that no book is open; the sleep view (FramedDragonPowerView) can hide one
+CLOSED_VIEW_RE='(HomePageView|DragonLibraryView)'
 
 RESULT=ok
 DOWNLOADED=0
@@ -57,11 +66,13 @@ COPY_OK=0
 MANIFEST_OK=0
 UPNEXT_OK=0
 COLLECTIONS_OK=0
+WRITES_OK=0
 COLL_LAST=0
 COLL_NEW_LAST=
+WRITES_LAST=0
+WRITES_NEW_LAST=
 DROP_ALLOWED=0
 MANIFEST_TIME=
-CHANGED=0
 HAVE_TOKEN=0
 CURL_PID=
 WATCHER=
@@ -353,6 +364,36 @@ check_collections() { # needs a checked manifest; lines go to $WORK/collections.
     COLLECTIONS_OK=1
 }
 
+check_writes() { # lines go to $WORK/writes.body, the ones above the last id to $WORK/writes.todo
+    f=$WORK/writes.txt
+    if ! printable "$f" || [ -n "$(tail -c 1 "$f")" ]; then
+        fail writes_refused "writes has a byte outside printable ASCII, or no line end"
+        return
+    fi
+    header=$(head -n 1 "$f")
+    if ! matches "$header" "tesseract-writes 1 $COUNT_RE $TIME_RE"; then
+        fail writes_refused "writes header"
+        return
+    fi
+    set -- $header
+    sed 1d "$f" > "$WORK/writes.body"
+    body=$WORK/writes.body
+    book="$TAB$NAME_RE$TAB$LAST_READ_RE$TAB"
+    # the saved positions are all of plain .epub books
+    if [ "$(grep -c '' "$body")" != "$3" ] \
+        || [ "$(grep -Evxc "$CID_RE$TAB(position$book$POSITION_RE$TAB$PERCENT_RE|status$book[012]$TAB-|title$book$HEX_RE$TAB(-|$HEX_RE))" "$body")" != 0 ] \
+        || ! awk -F"$TAB" -v p="$POSITION_MAX" -v t="$TITLE_MAX" '
+            $1 + 0 <= last { bad = 1 } { last = $1 + 0 }
+            $2 == "position" && ($3 !~ /\.epub$/ || $3 ~ /\.kepub\.epub$/ || length($5) > 2 * p) { bad = 1 }
+            $2 == "title" && (length($5) > 2 * t || length($6) > 2 * t) { bad = 1 }
+            END { exit bad }' "$body"; then
+        fail writes_refused "writes lines"
+        return
+    fi
+    awk -F"$TAB" -v last="$WRITES_LAST" '$1 + 0 > last + 0' "$body" > "$WORK/writes.todo"
+    WRITES_OK=1
+}
+
 # --- state ---------------------------------------------------------------------
 
 load_state() { # keeps only valid lines: the state file is on FAT and can be edited
@@ -392,34 +433,50 @@ shelf_id() { # UUID-shaped id derived from the shelf name
         | sed 's/^\(.\{8\}\)\(.\{4\}\)\(.\{4\}\)\(.\{4\}\)/\1-\2-\3-\4-/'
 }
 
-load_collection_ids() { # the files are on FAT and can be edited: a bad last id counts as 0, bad skip lines are dropped
-    COLL_LAST=0
-    if [ -f "$COLL_LAST_FILE" ] && printable "$COLL_LAST_FILE"; then
-        v=$(head -n 1 "$COLL_LAST_FILE")
-        matches "$v" "$CID_RE" && COLL_LAST=$v
+load_ids() { # load_ids <collections|writes>: sets LAST_ID. The files are on FAT and can be edited: a bad last id counts as 0, bad skip lines are dropped
+    LAST_ID=0
+    if [ -f "$HOME_DIR/$1.last" ] && printable "$HOME_DIR/$1.last"; then
+        v=$(head -n 1 "$HOME_DIR/$1.last")
+        matches "$v" "$CID_RE" && LAST_ID=$v
     fi
-    : > "$WORK/collections.skipped"
-    if [ -f "$COLL_SKIP_FILE" ] && printable "$COLL_SKIP_FILE"; then
-        grep -Ex "$CID_RE" "$COLL_SKIP_FILE" | sort -nu | tail -n 50 > "$WORK/collections.skipped"
+    : > "$WORK/$1.skipped"
+    if [ -f "$HOME_DIR/$1.skipped" ] && printable "$HOME_DIR/$1.skipped"; then
+        grep -Ex "$CID_RE" "$HOME_DIR/$1.skipped" | sort -nu | tail -n 50 > "$WORK/$1.skipped"
     fi
 }
 
-save_collection_ids() { # save_collection_ids <file of new skipped ids>: skips first, so a stop between the two loses no skip
-    if [ -s "$1" ]; then
-        cat "$WORK/collections.skipped" "$1" | sort -nu | tail -n 50 > "$WORK/collections.skipped.new"
+save_ids() { # save_ids <collections|writes> <file of new skipped ids> <last id>: skips first, so a stop between the two loses no skip
+    if [ -s "$2" ]; then
+        cat "$WORK/$1.skipped" "$2" | sort -nu | tail -n 50 > "$WORK/$1.skipped.new"
         guard
-        cp "$WORK/collections.skipped.new" "$HOME_DIR/collections.skipped.tmp" \
-            && mv -f "$HOME_DIR/collections.skipped.tmp" "$COLL_SKIP_FILE"
+        cp "$WORK/$1.skipped.new" "$HOME_DIR/$1.skipped.tmp" \
+            && mv -f "$HOME_DIR/$1.skipped.tmp" "$HOME_DIR/$1.skipped"
         flush
-        mv -f "$WORK/collections.skipped.new" "$WORK/collections.skipped"
+        mv -f "$WORK/$1.skipped.new" "$WORK/$1.skipped"
     fi
     guard
-    echo "$COLL_NEW_LAST" > "$HOME_DIR/collections.last.tmp" && mv -f "$HOME_DIR/collections.last.tmp" "$COLL_LAST_FILE"
+    echo "$3" > "$HOME_DIR/$1.last.tmp" && mv -f "$HOME_DIR/$1.last.tmp" "$HOME_DIR/$1.last"
     flush
-    COLL_LAST=$COLL_NEW_LAST
+    case $1 in collections) COLL_LAST=$3 ;; writes) WRITES_LAST=$3 ;; esac
+}
+
+note_reload() { # call before each change that Nickel must read, and make no change when it is false: then a stop or an open book delays the reload and does not lose it
+    [ -e "$RELOAD_PENDING" ] && return
+    guard
+    # not ":": a failed redirection of a special builtin ends the shell
+    if ! true > "$RELOAD_PENDING"; then
+        fail reload_note_failed "note of the reload"
+        return 1
+    fi
+    flush
 }
 
 # --- steps ---------------------------------------------------------------------
+
+starts_soon() { # true when a change that waits gives the book progress
+    [ "$WRITES_OK" = 1 ] && awk -F"$TAB" -v n="$1" '
+        $3 == n && ($2 == "position" || $2 == "status" && $5 != "0") { f = 1 } END { exit !f }' "$WORK/writes.todo"
+}
 
 has_progress() { # true when the database shows progress, or when the query fails
     n=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" \
@@ -500,11 +557,14 @@ download_book() { # download_book <id> <size> <hash> <name>: 0 done, 2 network l
         fail hash_mismatch "book size or content hash"
         return 1
     fi
+    if ! note_reload; then
+        rm -f "$part"
+        return 1
+    fi
     guard
     mv -f "$part" "$BOOKS/$4"
     flush
     DOWNLOADED=$((DOWNLOADED + 1))
-    CHANGED=1
 }
 
 sync_books() {
@@ -525,7 +585,7 @@ sync_books() {
                 state_set "$id" "$hash" "$name"
                 continue
             fi
-            if has_progress "$name"; then
+            if has_progress "$name" || starts_soon "$name"; then
                 log "started book kept: content changed in Dropbox"
                 KEPT=$((KEPT + 1))
                 continue
@@ -555,10 +615,10 @@ delete_dropped() {
                 fail drop_capped "more than $MAX_DROPS drops for this manifest without drop-allowed"
                 break
             fi
+            note_reload || break
             guard
             rm -f "$BOOKS/$name"
             DELETED=$((DELETED + 1))
-            CHANGED=1
             # the count is on storage before the next delete, so a stop keeps it
             echo "$MANIFEST_TIME $((used + DELETED))" > "$DROPS.tmp" && mv -f "$DROPS.tmp" "$DROPS"
             flush
@@ -702,15 +762,63 @@ write_shelves() { # Up next and the collection changes, in one transaction, only
         log "collection unchanged"
         return
     fi
+    apply_changes collection collections "$WORK/shelves.sql" "$COLL_NEW_LAST"
+}
+
+writes_plan() { # SQL of each change above the last id goes to $WORK/writes.sql; sets WRITES_NEW_LAST
+    while IFS="$TAB" read -r id op name last_read a b; do
+        if ! matches "$id" "$CID_RE" || ! matches "$name" "$NAME_RE" || ! matches "$last_read" "$LAST_READ_RE" \
+            || ! matches "$a" "([012]|$HEX_RE)" || ! matches "$b" "(-|$PERCENT_RE|$HEX_RE)"; then
+            fail writes_refused "writes line after read"
+            return 1
+        fi
+        if ! awk -F"$TAB" -v n="$name" '$3 == n { f = 1 } END { exit !f }' "$WORK/state" || [ ! -f "$BOOKS/$name" ]; then
+            log "writes change $id skipped: book not on the Kobo"
+            echo "insert or ignore into temp.skip values($id);"
+            continue
+        fi
+        [ "$last_read" = - ] && last_read=
+        # another read time means that the user opened the book after the copy that the change comes from
+        row="ContentID = 'file://$DEVICE_BOOKS/$(sqlq "$name")' and ContentType = 6 and coalesce(DateLastRead, '') = '$last_read'"
+        case $op in
+            position) set="ChapterIDBookmarked = cast(x'$a' as text), ___PercentRead = $b, ReadStatus = 1" ;;
+            status)
+                set="ReadStatus = $a"
+                [ "$a" = 0 ] && set="$set, ___PercentRead = 0, ChapterIDBookmarked = null" ;;
+            title)
+                author=null
+                [ "$b" = - ] || author="cast(x'$b' as text)"
+                set="Title = cast(x'$a' as text), Attribution = $author" ;;
+        esac
+        echo "insert or ignore into temp.skip select $id where not exists (select 1 from content where $row);
+update content set $set where $row;"
+    done < "$WORK/writes.todo" > "$WORK/writes.sql"
+    WRITES_NEW_LAST=$(tail -n 1 "$WORK/writes.todo" | cut -f1)
+}
+
+write_books() { # the position, status and title changes, in one transaction
+    [ -s "$WORK/writes.todo" ] || return
+    writes_plan && apply_changes writes writes "$WORK/writes.sql" "$WRITES_NEW_LAST"
+}
+
+apply_changes() { # apply_changes <result prefix> <collections|writes> <SQL file> <last id, or empty>
     {
         echo ".timeout 5000"
         echo "begin immediate;"
         echo "create temp table skip(id integer primary key);"
-        cat "$WORK/shelves.sql"
+        cat "$3"
         echo "commit;"
         echo "select 'skip ' || id from temp.skip order by id;"
         echo "select 'changes ' || (total_changes() - (select count(*) from temp.skip));"
-    } > "$WORK/shelves.run"
+    } > "$WORK/changes.run"
+    noted=0
+    [ -e "$RELOAD_PENDING" ] && noted=1
+    note_reload || return
+    # after the flush of the note, which can take long
+    if ! no_open_book "$1 write"; then
+        [ $noted = 0 ] && guard && rm -f "$RELOAD_PENDING"
+        return
+    fi
     # a stop between the commit and the saved ids would apply the changes again, and a sequence of
     # changes that match shelves by name is not idempotent: hold the stop signal until the ids are saved
     STOP_PENDING=
@@ -718,32 +826,50 @@ write_shelves() { # Up next and the collection changes, in one transaction, only
     trap 'STOP_PENDING=INT' INT
     guard
     # the SQL goes on stdin: a run with many rows is longer than one argv string may be
-    if ! "$SQLITE" -safe -bail "$DB" < "$WORK/shelves.run" > "$WORK/shelves.out" 2>>"$LOG"; then
+    if ! "$SQLITE" -safe -bail "$DB" < "$WORK/changes.run" > "$WORK/changes.out" 2>>"$LOG"; then
+        # the note stays: the error can come after the commit
         flush
-        fail collection_failed "collection write"
+        fail "$1_failed" "$1 write"
         stop_traps
         [ -n "$STOP_PENDING" ] && on_stop "signal $STOP_PENDING"
         return
     fi
     flush
-    grep -q '^changes [1-9]' "$WORK/shelves.out" && CHANGED=1
-    if [ -n "$COLL_NEW_LAST" ]; then
-        sed -n 's/^skip //p' "$WORK/shelves.out" > "$WORK/skipped.ids"
-        save_collection_ids "$WORK/skipped.ids"
+    if [ -n "$4" ]; then
+        sed -n 's/^skip //p' "$WORK/changes.out" > "$WORK/skipped.ids"
+        save_ids "$2" "$WORK/skipped.ids" "$4"
+    fi
+    if [ $noted = 0 ] && ! grep -q '^changes [1-9]' "$WORK/changes.out"; then
+        guard
+        rm -f "$RELOAD_PENDING"
     fi
     stop_traps
     [ -n "$STOP_PENDING" ] && on_stop "signal $STOP_PENDING"
     check=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" "pragma integrity_check;" </dev/null 2>>"$LOG")
     if [ "$check" != ok ]; then
-        fail collection_failed "integrity check after the collection write"
+        fail "$1_failed" "integrity check after the $1 write"
         return
     fi
-    log "collection written"
+    log "$1 written"
+}
+
+no_open_book() { # no_open_book <step>. Nickel keeps its own values of an open book, and a reload closes the book: an unknown answer counts as open
+    view=$("$QNDB" -m ndbCurrentView </dev/null 2>>"$LOG") || view=
+    matches "$view" "$CLOSED_VIEW_RE" && return 0
+    log "$1 waits: a book can be open (view ${view:--})"
+    return 1
 }
 
 rescan() {
     if [ -x "$QNDB" ]; then
-        "$QNDB" -m pfmRescanBooksFull </dev/null >>"$LOG" 2>&1 || log "qndb rescan failed"
+        no_open_book "reload" || return
+        if "$QNDB" -m pfmRescanBooksFull </dev/null >>"$LOG" 2>&1; then
+            guard
+            rm -f "$RELOAD_PENDING"
+            flush
+        else
+            log "qndb rescan failed"
+        fi
     else
         log "qndb not found: no rescan"
     fi
@@ -765,8 +891,9 @@ upload_status() {
         echo "collections_last=$COLL_LAST"
         skipped=$(tr '\n' ',' < "$WORK/collections.skipped" 2>/dev/null | sed 's/,$//')
         echo "collections_skipped=${skipped:--}"
-        echo "writes_last=0"
-        echo "writes_skipped=-"
+        echo "writes_last=$WRITES_LAST"
+        skipped=$(tr '\n' ',' < "$WORK/writes.skipped" 2>/dev/null | sed 's/,$//')
+        echo "writes_skipped=${skipped:--}"
     } > "$WORK/status.txt"
     dbx_upload /sync/status.txt "$WORK/status.txt" overwrite || log "status upload failed"
 }
@@ -808,7 +935,10 @@ else
 fi
 start_watcher
 mkdir "$WORK" || { RESULT=work_dir_failed; exit 1; }
-load_collection_ids
+load_ids collections
+COLL_LAST=$LAST_ID
+load_ids writes
+WRITES_LAST=$LAST_ID
 
 # 3. network
 i=0
@@ -853,6 +983,8 @@ if [ "$MANIFEST_OK" = 1 ]; then
         2) log "no collections file: category shelves skipped" ;;
         *) log "category shelves skipped" ;;
     esac
+    # the bot writes this file only once it has a change for a book: no file is no failure
+    dbx_try_download /sync/kobo-writes.txt "$WORK/writes.txt" writes && check_writes
 fi
 
 # 6. database copy
@@ -871,14 +1003,16 @@ if [ "$MANIFEST_OK" = 1 ]; then
     else
         log "no delete: the database copy is not saved"
     fi
-    # 9. Up next and the category shelves
+    # 9. Up next, the category shelves and the changes of the books
     if [ "$UPNEXT_OK" = 1 ] || [ "$COLLECTIONS_OK" = 1 ]; then
         write_shelves
     fi
+    # last, so that little time is left to open a book before the reload
+    [ "$WRITES_OK" = 1 ] && write_books
 fi
 
-# 10. rescan
-[ "$CHANGED" = 1 ] && rescan
+# 10. rescan, also the one that an earlier run left
+[ -e "$RELOAD_PENDING" ] && rescan
 
 # 11. status and log
 upload_status
