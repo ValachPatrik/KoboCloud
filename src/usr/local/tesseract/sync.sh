@@ -54,8 +54,8 @@ HEX_RE='([2-689a-f][0-9a-f]|7[0-9a-e])+'
 POSITION_RE='([3-689a-f][0-9a-f]|2[0-24-9a-f]|7[0-9a-e])+23706f696e74282f31(2f3[1-9](3[0-9])*)+3a(3[0-9])+29'
 POSITION_MAX=500
 TITLE_MAX=800
-# the answers of ndbCurrentView that show that no book is open
-CLOSED_VIEW_RE='HomePageView'
+# the answers of ndbCurrentView that show that no book is open; the sleep view (FramedDragonPowerView) can hide one
+CLOSED_VIEW_RE='(HomePageView|DragonLibraryView)'
 
 RESULT=ok
 DOWNLOADED=0

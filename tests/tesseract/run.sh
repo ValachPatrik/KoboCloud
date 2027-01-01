@@ -1477,7 +1477,7 @@ test_writes_never_read() { # DateLastRead NULL and '' are both "-"
 }
 
 test_writes_book_open() {
-    for v in ReadingView ERROR '' SomeNewView HomePageViewOld; do
+    for v in ReadingView FramedDragonPowerView ERROR '' SomeNewView HomePageViewOld; do
         setup "writes_book_open_$v"
         synced_book
         echo "$v" > "$D/view"
@@ -1495,6 +1495,15 @@ test_writes_book_open() {
         check "view '$v': the next run writes the shelf" [ -n "$(live_books 'Up next')" ]
         check "view '$v': one reload" [ "$(reloads)" = 1 ]
     done
+}
+
+test_writes_in_the_library() {
+    synced_book
+    echo DragonLibraryView > "$D/view"
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "written" [ "$(row a-book.epub | cut -d'|' -f1)$(status writes_last)" = 21 ]
+    check "one reload" [ "$(reloads)" = 1 ]
 }
 
 test_reload_waits_for_closed_book() {
