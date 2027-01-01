@@ -460,11 +460,14 @@ save_ids() { # save_ids <collections|writes> <file of new skipped ids> <last id>
     case $1 in collections) COLL_LAST=$3 ;; writes) WRITES_LAST=$3 ;; esac
 }
 
-note_reload() { # call before each change that Nickel must read: then a stop or an open book delays the reload and does not lose it
+note_reload() { # call before each change that Nickel must read, and make no change when it is false: then a stop or an open book delays the reload and does not lose it
     [ -e "$RELOAD_PENDING" ] && return
     guard
     # not ":": a failed redirection of a special builtin ends the shell
-    true > "$RELOAD_PENDING" || fail reload_note_failed "note of the reload"
+    if ! true > "$RELOAD_PENDING"; then
+        fail reload_note_failed "note of the reload"
+        return 1
+    fi
     flush
 }
 
@@ -554,7 +557,10 @@ download_book() { # download_book <id> <size> <hash> <name>: 0 done, 2 network l
         fail hash_mismatch "book size or content hash"
         return 1
     fi
-    note_reload
+    if ! note_reload; then
+        rm -f "$part"
+        return 1
+    fi
     guard
     mv -f "$part" "$BOOKS/$4"
     flush
@@ -609,7 +615,7 @@ delete_dropped() {
                 fail drop_capped "more than $MAX_DROPS drops for this manifest without drop-allowed"
                 break
             fi
-            note_reload
+            note_reload || break
             guard
             rm -f "$BOOKS/$name"
             DELETED=$((DELETED + 1))
@@ -807,7 +813,7 @@ apply_changes() { # apply_changes <result prefix> <collections|writes> <SQL file
     } > "$WORK/changes.run"
     noted=0
     [ -e "$RELOAD_PENDING" ] && noted=1
-    note_reload
+    note_reload || return
     # after the flush of the note, which can take long
     if ! no_open_book "$1 write"; then
         [ $noted = 0 ] && guard && rm -f "$RELOAD_PENDING"

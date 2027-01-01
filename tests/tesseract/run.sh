@@ -1690,6 +1690,7 @@ test_writes_failed() {
     check "result writes_failed" [ "$(status result)" = writes_failed ]
     check "one transaction: nothing written" [ "$(row a-book.epub)" = "$OLD_ROW" ]
     check "not confirmed" [ "$(status writes_last)" = 0 ]
+    check "the error can come after the commit, so a reload" [ "$(reloads)" = 1 ]
 }
 
 test_writes_error_after_commit() {
@@ -1723,9 +1724,18 @@ test_old_reload_note_kept_by_a_skip() {
 test_reload_note_not_writable() {
     synced_book
     ln -s "$T/missing/file" "$R/$PENDING"
+    book id:bbb2 b-book.epub 100; manifest
     writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
     run_sync
-    check "the run goes on and reports it" [ "$(status result)$(status writes_last)" = reload_note_failed1 ]
+    check "the run goes on and reports it" [ "$(status result)$(status writes_last)" = reload_note_failed0 ]
+    check "no change that Nickel would not read" [ "$(row a-book.epub)$(status downloaded)" = "${OLD_ROW}0" ]
+    MANIFEST_LINES=; manifest 1
+    run_sync
+    check "no delete" [ "$(status deleted)" = 0 ]
+    rm "$R/$PENDING"
+    book id:bbb2 b-book.epub 100; manifest 1
+    run_sync
+    check "the next good run does the changes" [ "$(status downloaded) $(status deleted) $(reloads)" = "1 1 1" ]
 }
 
 test_writes_stop_signal_during_write() {
