@@ -21,7 +21,7 @@ pid=
 is_battery=
 case $POWER_SUPPLY_TYPE:$POWER_SUPPLY_NAME in Battery:*|*_bat|*battery*) is_battery=1 ;; esac
 # the last online value of each supply, on tmpfs; no file counts as offline, so the sync stops
-ONLINE=$ROOT/tmp/tesseract-online.$(printf '%s' "$POWER_SUPPLY_NAME" | tr -cd 'A-Za-z0-9_-' | cut -c 1-80)
+ONLINE=$ROOT/tmp/tesseract-online.$POWER_SUPPLY_NAME
 was_online=$(cat "$ONLINE" 2>/dev/null)
 case $POWER_SUPPLY_ONLINE in 0|1) echo "$POWER_SUPPLY_ONLINE" > "$ONLINE" ;; esac
 if [ "$POWER_SUPPLY_ONLINE" = 1 ] && [ "$was_online" != 1 ] && [ -z "$is_battery" ]; then

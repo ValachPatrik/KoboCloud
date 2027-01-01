@@ -458,6 +458,11 @@ test_charger_repeat_event_no_signal() { # PAT-302: a charging Kobo repeats onlin
     run_as_sync
     ac 1 usb
     check "the first event of another supply stops the sync" [ "$(terms)" = 2 ]
+    run_as_sync
+    ac 0; ac 2
+    check "online=2: no signal" [ "$(terms)" = 2 ]
+    ac 1
+    check "online=2 does not hide the plug after it" [ "$(terms)" = 3 ]
     kill $other 2>/dev/null
 }
 
