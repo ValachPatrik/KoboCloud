@@ -1477,7 +1477,7 @@ test_writes_never_read() { # DateLastRead NULL and '' are both "-"
 }
 
 test_writes_book_open() {
-    for v in ReadingView ERROR '' SomeNewView; do
+    for v in ReadingView ERROR '' SomeNewView HomePageViewOld; do
         setup "writes_book_open_$v"
         synced_book
         echo "$v" > "$D/view"
@@ -1498,7 +1498,8 @@ test_writes_book_open() {
 }
 
 test_reload_waits_for_closed_book() {
-    book id:aaa1 a-book.epub 100; manifest; upnext
+    synced_book
+    book id:bbb2 b-book.epub 100; manifest
     echo ReadingView > "$D/view"
     run_sync
     check "downloaded" [ "$(status downloaded)" = 1 ]
@@ -1514,12 +1515,88 @@ test_reload_waits_for_closed_book() {
 
 test_reload_after_book_opened_during_write() {
     synced_book
-    printf 'HomePageView\nHomePageView\nReadingView\n' > "$D/view"
+    printf 'HomePageView\nReadingView\n' > "$D/view"
     writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
     run_sync
     check "written" [ "$(row a-book.epub | cut -d'|' -f1)" = 2 ]
     check "no reload into the open book" [ "$(reloads)" = "" ]
     check "the reload is noted" [ -e "$R/$PENDING" ]
+}
+
+test_writes_book_opened_during_plan() { # the plan of many lines takes seconds
+    synced_book
+    rm "$R/usr/bin/qndb"
+    { echo '#!/bin/sh'; echo "[ \"\$2\" = ndbCurrentView ] && ls '$R'/tmp/tesseract.work.*/writes.sql >> '$T/planned' 2>/dev/null"
+      echo "exec sh '$HERE/fakes/qndb' \"\$@\""; } > "$R/usr/bin/qndb"
+    chmod 755 "$R/usr/bin/qndb"
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "written" [ "$(status writes_last)" = 1 ]
+    check "the first look at the view comes after the plan" [ "$(grep -c writes.sql "$T/planned")" = "2" ]
+}
+
+reload_noted_case() { # <description>: a stop at the first flush after the change; then the next run reloads
+    check "$1: result usb_stopped" [ "$(status result)" = usb_stopped ]
+    check "$1: the reload is noted" [ -e "$R/$PENDING" ]
+}
+
+stop_at_flush() { # stop_at_flush <shell condition>: the mount goes read-only at the first flush at which the condition is true
+    rm "$T/bin/sync"
+    printf '#!/bin/sh\nif %s; then echo "/dev/mmcblk0p3 /mnt/onboard vfat ro 0 0" > "%s/proc/mounts"; fi\nexit 0\n' "$1" "$R" > "$T/bin/sync"
+    chmod 755 "$T/bin/sync"
+}
+
+test_reload_noted_before_the_change() {
+    synced_book
+    book id:bbb2 b-book.epub 100; manifest
+    stop_at_flush "[ -e '$R/mnt/onboard/tesseract/b-book.epub' ]"
+    run_sync
+    reload_noted_case "download"
+    setup reload_noted_delete
+    synced_book
+    MANIFEST_LINES=; manifest 1
+    stop_at_flush "[ ! -e '$R/mnt/onboard/tesseract/a-book.epub' ]"
+    run_sync
+    reload_noted_case "delete"
+    setup reload_noted_write
+    synced_book
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    stop_at_flush "[ -e '$R/$WRITES_LAST' ]"
+    run_sync
+    check "write: written" [ "$(row a-book.epub | cut -d'|' -f1)" = 2 ]
+    reload_noted_case "write"
+}
+
+test_no_reload_note_without_a_change() {
+    synced_book
+    writes "$(wr 1 status a-book.epub 2020-01-01T00:00:00Z 2 -)"
+    run_sync
+    check "only a skip: no reload and no note" [ "$(reloads)$(ls "$R/$PENDING" 2>/dev/null)" = "" ]
+}
+
+test_writes_only_the_book_row() {
+    synced_book
+    sql "insert into content(ContentID,ContentType,Title,ReadStatus,DateLastRead) values('file:///mnt/onboard/tesseract/a-book.epub','9','Other row',0,'$READ_AT')"
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "the row of another type is unchanged" [ "$(sql "select ReadStatus from content where Title='Other row'")" = 0 ]
+}
+
+test_writes_bad_last_id() {
+    synced_book
+    echo "9x" > "$R/$WRITES_LAST"
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "a bad last id counts as 0" [ "$(status writes_last)$(row a-book.epub | cut -d'|' -f1)" = 12 ]
+}
+
+test_writes_user_file() { # a file that the sync did not put there
+    synced_book
+    echo x > "$R/mnt/onboard/tesseract/own.epub"
+    sql "insert into content(ContentID,ContentType,Title,ReadStatus) values('file:///mnt/onboard/tesseract/own.epub','6','Own',0)"
+    writes "$(wr 1 status own.epub - 2 -)"
+    run_sync
+    check "skipped and unchanged" [ "$(status writes_skipped)$(sql "select ReadStatus from content where Title='Own'")" = 10 ]
 }
 
 test_reload_noted_when_stopped() {
@@ -1583,6 +1660,7 @@ test_writes_refused() {
     writes "$good"; sed -i.b 's/^tesseract-writes 1 /tesseract-writes 2 /' "$D/files/sync/kobo-writes.txt"; writes_refused_case "another version"
     writes "$good"; sed -i.b 's/^tesseract-writes 1 1/tesseract-writes 1 2/' "$D/files/sync/kobo-writes.txt"; writes_refused_case "line count"
     writes "$good" "$good"; writes_refused_case "an id two times"
+    writes "$good"; printf '%s' "$(cat "$D/files/sync/kobo-writes.txt")" > "$T/cut"; cp "$T/cut" "$D/files/sync/kobo-writes.txt"; writes_refused_case "no line end"
     for l in "$(wr 2 erase a-book.epub $READ_AT 2 -)" "$(wr 2 status ../a.epub $READ_AT 2 -)" "$(wr 2 status a-book.epub '' 2 -)" \
         "$(wr 2 status a-book.epub "x'y" 2 -)" "$(wr 2 status a-book.epub $READ_AT 3 -)" "$(wr 2 status a-book.epub $READ_AT 2 1)" \
         "$(wr 2 position a-book.epub $READ_AT "$p" 0)" "$(wr 2 position a-book.epub $READ_AT "$p" 101)" \
@@ -1590,7 +1668,8 @@ test_writes_refused() {
         "$(wr 2 position a-book.epub $READ_AT "$(hex 'ch1.xhtml')" 5)" "$(wr 2 position a-book.epub $READ_AT "$(hex 'c#d#point(/1/2:0)')" 5)" \
         "$(wr 2 position a-book.epub $READ_AT "$(hex "$far$POINT")" 5)" \
         "$(wr 2 title a-book.epub $READ_AT abc -)" "$(wr 2 title a-book.epub $READ_AT ZZ -)" "$(wr 2 title a-book.epub $READ_AT - -)" \
-        "$(wr 2 title a-book.epub $READ_AT 410a42 -)" "$(wr 2 title a-book.epub $READ_AT 41 7f)" "$(wr 2 title a-book.epub $READ_AT "$(hex "$long")" -)"; do
+        "$(wr 2 title a-book.epub $READ_AT 410a42 -)" "$(wr 2 title a-book.epub $READ_AT 41 7f)" "$(wr 2 title a-book.epub $READ_AT "$(hex "$long")" -)" \
+        "$(wr 2 title a-book.epub $READ_AT 41 "$(hex "$long")")"; do
         writes "$good" "$l"; writes_refused_case "line $(printf '%.60s' "$l" | tr '\t' ' ')"
     done
 }
@@ -1635,7 +1714,7 @@ test_writes_ids_of_shelves_apart() {
 
 # --- runner ------------------------------------------------------------------
 
-ALL=$(sed -n 's/^\(test_[a-z_0-9]*\)() {$/\1/p' "$0")
+ALL=$(sed -n 's/^\(test_[a-z_0-9]*\)() {.*$/\1/p' "$0")
 [ $# -gt 0 ] && ALL=$*
 for t in $ALL; do
     CASE_FAIL=0

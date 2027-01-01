@@ -73,7 +73,6 @@ WRITES_LAST=0
 WRITES_NEW_LAST=
 DROP_ALLOWED=0
 MANIFEST_TIME=
-CHANGED=0
 HAVE_TOKEN=0
 CURL_PID=
 WATCHER=
@@ -367,8 +366,8 @@ check_collections() { # needs a checked manifest; lines go to $WORK/collections.
 
 check_writes() { # lines go to $WORK/writes.body, the ones above the last id to $WORK/writes.todo
     f=$WORK/writes.txt
-    if ! printable "$f"; then
-        fail writes_refused "writes has a byte outside printable ASCII"
+    if ! printable "$f" || [ -n "$(tail -c 1 "$f")" ]; then
+        fail writes_refused "writes has a byte outside printable ASCII, or no line end"
         return
     fi
     header=$(head -n 1 "$f")
@@ -461,8 +460,7 @@ save_ids() { # save_ids <collections|writes> <file of new skipped ids> <last id>
     case $1 in collections) COLL_LAST=$3 ;; writes) WRITES_LAST=$3 ;; esac
 }
 
-set_changed() { # the note is on storage, so a stop or an open book delays the reload and does not lose it
-    CHANGED=1
+note_reload() { # call before each change that Nickel must read: then a stop or an open book delays the reload and does not lose it
     [ -e "$RELOAD_PENDING" ] && return
     guard
     : > "$RELOAD_PENDING"
@@ -555,11 +553,11 @@ download_book() { # download_book <id> <size> <hash> <name>: 0 done, 2 network l
         fail hash_mismatch "book size or content hash"
         return 1
     fi
+    note_reload
     guard
     mv -f "$part" "$BOOKS/$4"
     flush
     DOWNLOADED=$((DOWNLOADED + 1))
-    set_changed
 }
 
 sync_books() {
@@ -610,10 +608,10 @@ delete_dropped() {
                 fail drop_capped "more than $MAX_DROPS drops for this manifest without drop-allowed"
                 break
             fi
+            note_reload
             guard
             rm -f "$BOOKS/$name"
             DELETED=$((DELETED + 1))
-            set_changed
             # the count is on storage before the next delete, so a stop keeps it
             echo "$MANIFEST_TIME $((used + DELETED))" > "$DROPS.tmp" && mv -f "$DROPS.tmp" "$DROPS"
             flush
@@ -806,6 +804,10 @@ apply_changes() { # apply_changes <result prefix> <collections|writes> <SQL file
         echo "select 'skip ' || id from temp.skip order by id;"
         echo "select 'changes ' || (total_changes() - (select count(*) from temp.skip));"
     } > "$WORK/changes.run"
+    no_open_book "$1 write" || return
+    noted=0
+    [ -e "$RELOAD_PENDING" ] && noted=1
+    note_reload
     # a stop between the commit and the saved ids would apply the changes again, and a sequence of
     # changes that match shelves by name is not idempotent: hold the stop signal until the ids are saved
     STOP_PENDING=
@@ -814,6 +816,7 @@ apply_changes() { # apply_changes <result prefix> <collections|writes> <SQL file
     guard
     # the SQL goes on stdin: a run with many rows is longer than one argv string may be
     if ! "$SQLITE" -safe -bail "$DB" < "$WORK/changes.run" > "$WORK/changes.out" 2>>"$LOG"; then
+        [ $noted = 0 ] && guard && rm -f "$RELOAD_PENDING"
         flush
         fail "$1_failed" "$1 write"
         stop_traps
@@ -825,7 +828,10 @@ apply_changes() { # apply_changes <result prefix> <collections|writes> <SQL file
         sed -n 's/^skip //p' "$WORK/changes.out" > "$WORK/skipped.ids"
         save_ids "$2" "$WORK/skipped.ids" "$4"
     fi
-    grep -q '^changes [1-9]' "$WORK/changes.out" && set_changed
+    if [ $noted = 0 ] && ! grep -q '^changes [1-9]' "$WORK/changes.out"; then
+        guard
+        rm -f "$RELOAD_PENDING"
+    fi
     stop_traps
     [ -n "$STOP_PENDING" ] && on_stop "signal $STOP_PENDING"
     check=$("$SQLITE" -safe -readonly "$DB" ".timeout 5000" "pragma integrity_check;" </dev/null 2>>"$LOG")
@@ -988,16 +994,14 @@ if [ "$MANIFEST_OK" = 1 ]; then
     fi
     # 9. Up next, the category shelves and the changes of the books
     if [ "$UPNEXT_OK" = 1 ] || [ "$COLLECTIONS_OK" = 1 ]; then
-        no_open_book "collection write" && write_shelves
+        write_shelves
     fi
     # last, so that little time is left to open a book before the reload
-    if [ "$WRITES_OK" = 1 ]; then
-        no_open_book "writes" && write_books
-    fi
+    [ "$WRITES_OK" = 1 ] && write_books
 fi
 
 # 10. rescan, also the one that an earlier run left
-if [ "$CHANGED" = 1 ] || [ -e "$RELOAD_PENDING" ]; then rescan; fi
+[ -e "$RELOAD_PENDING" ] && rescan
 
 # 11. status and log
 upload_status
