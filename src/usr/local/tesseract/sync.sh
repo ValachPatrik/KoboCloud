@@ -463,7 +463,8 @@ save_ids() { # save_ids <collections|writes> <file of new skipped ids> <last id>
 note_reload() { # call before each change that Nickel must read: then a stop or an open book delays the reload and does not lose it
     [ -e "$RELOAD_PENDING" ] && return
     guard
-    : > "$RELOAD_PENDING"
+    # not ":": a failed redirection of a special builtin ends the shell
+    true > "$RELOAD_PENDING" || fail reload_note_failed "note of the reload"
     flush
 }
 
@@ -804,10 +805,14 @@ apply_changes() { # apply_changes <result prefix> <collections|writes> <SQL file
         echo "select 'skip ' || id from temp.skip order by id;"
         echo "select 'changes ' || (total_changes() - (select count(*) from temp.skip));"
     } > "$WORK/changes.run"
-    no_open_book "$1 write" || return
     noted=0
     [ -e "$RELOAD_PENDING" ] && noted=1
     note_reload
+    # after the flush of the note, which can take long
+    if ! no_open_book "$1 write"; then
+        [ $noted = 0 ] && guard && rm -f "$RELOAD_PENDING"
+        return
+    fi
     # a stop between the commit and the saved ids would apply the changes again, and a sequence of
     # changes that match shelves by name is not idempotent: hold the stop signal until the ids are saved
     STOP_PENDING=
@@ -816,7 +821,7 @@ apply_changes() { # apply_changes <result prefix> <collections|writes> <SQL file
     guard
     # the SQL goes on stdin: a run with many rows is longer than one argv string may be
     if ! "$SQLITE" -safe -bail "$DB" < "$WORK/changes.run" > "$WORK/changes.out" 2>>"$LOG"; then
-        [ $noted = 0 ] && guard && rm -f "$RELOAD_PENDING"
+        # the note stays: the error can come after the commit
         flush
         fail "$1_failed" "$1 write"
         stop_traps

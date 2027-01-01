@@ -1690,7 +1690,42 @@ test_writes_failed() {
     check "result writes_failed" [ "$(status result)" = writes_failed ]
     check "one transaction: nothing written" [ "$(row a-book.epub)" = "$OLD_ROW" ]
     check "not confirmed" [ "$(status writes_last)" = 0 ]
-    check "no reload" [ "$(reloads)" = "" ]
+}
+
+test_writes_error_after_commit() {
+    synced_book
+    stop_fake_sqlite 'exit 1'
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "written, with an error" [ "$(row a-book.epub | cut -d'|' -f1) $(status result)" = "2 writes_failed" ]
+    check "the reload is done" [ "$(reloads)" = 1 ]
+}
+
+test_writes_book_opened_during_flush() {
+    synced_book
+    rm "$T/bin/sync"
+    printf '#!/bin/sh\nls "%s"/tmp/tesseract.work.*/writes.sql >/dev/null 2>&1 && echo ReadingView > "%s/view"\nexit 0\n' "$R" "$D" > "$T/bin/sync"
+    chmod 755 "$T/bin/sync"
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "nothing written to the open book" [ "$(row a-book.epub)$(status writes_last)" = "${OLD_ROW}0" ]
+    check "no note without a change" [ ! -e "$R/$PENDING" ]
+}
+
+test_old_reload_note_kept_by_a_skip() {
+    synced_book
+    : > "$R/$PENDING"
+    writes "$(wr 1 status a-book.epub 2020-01-01T00:00:00Z 2 -)"
+    run_sync
+    check "the reload of an earlier run is done" [ "$(reloads)" = 1 ]
+}
+
+test_reload_note_not_writable() {
+    synced_book
+    ln -s "$T/missing/file" "$R/$PENDING"
+    writes "$(wr 1 status a-book.epub $READ_AT 2 -)"
+    run_sync
+    check "the run goes on and reports it" [ "$(status result)$(status writes_last)" = reload_note_failed1 ]
 }
 
 test_writes_stop_signal_during_write() {
